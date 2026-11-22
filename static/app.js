@@ -642,6 +642,21 @@
       h('div', 'li-head', h('span', 'tile-label', t.title || ''), h('span', 'data', value)),
       bar(pct, tone));
   }
+  // A release name cut to its useful part: "Blue.Planet.III.S01E05.The.Deep.2160p..." -> "Blue Planet III S01E05".
+  // Cuts after the first season/episode token, else after a year that is not the first word,
+  // else before the first quality/source token. Falls back to the original name.
+  function shortRelease(name) {
+    const words = String(name || '').replace(/[._]+/g, ' ').trim().split(/\s+/).filter(Boolean);
+    const bare = (w) => w.replace(/^[([]+|[)\]]+$/g, '');
+    let end = words.findIndex((w) => /^S\d{1,2}(E\d{1,3})*$/i.test(bare(w))) + 1;
+    if (!end) end = words.findIndex((w, i) => i > 0 && /^(19|20)\d\d$/.test(bare(w))) + 1;
+    if (!end) {
+      const q = words.findIndex((w) => /^(\d{3,4}[pi]|4K|UHD|WEB(-?DL|-?Rip)?|Blu-?Ray|BDRip|BRRip|HDTV|HDRip|DVDRip|REMUX|x26[45]|HEVC)$/i.test(bare(w)));
+      if (q > 0) end = q;
+    }
+    const out = (end ? words.slice(0, end) : words).join(' ');
+    return out || String(name || '');
+  }
   // A torrent the ratio boost job keeps seeding (freeleech, deleted by the job after N h).
   function ratioRow(t) {
     let value, pct;
@@ -653,8 +668,10 @@
       value = `ai urcat ${gb(t.uploaded)} · ${left > 0 ? `mai stă ${n0.format(left)}${NBSP}h` : 'se șterge curând'}`;
       pct = t.ratio_seed_hours ? (t.seed_hours || 0) / t.ratio_seed_hours * 100 : 100;
     }
+    const name = h('span', 'tile-label', shortRelease(t.title));
+    if (t.title) name.title = t.title;
     return h('div', 'li',
-      h('div', 'li-head', h('span', 'tile-label', t.title || ''), h('span', 'data', value)),
+      h('div', 'li-head', name, h('span', 'data', value)),
       bar(pct, ''));
   }
   function renderSeed(list) {
