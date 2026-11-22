@@ -4,19 +4,19 @@
 //! until this job deletes it.
 //!
 //! ## Series (Sonarr + Plex section 2)
-//! Per Sonarr series, per season >= 1 (specials, season 0, are never touched), the season's
-//! episode files are deleted only when ALL hold:
-//! - the season has at least one episode file, and every aired episode of it has a file (an
-//!   episode without a file must have an air date in the future; an undated one keeps the
-//!   season), so a half-downloaded season is never cleaned; Sonarr's episodes and episode
+//! Per Sonarr series, per season >= 1 (specials, season 0, are never touched; the series'
+//! last season is no exception, new seasons are added through the Plex Watchlist), the
+//! season's episode files are deleted only when ALL hold:
+//! - the season has at least one episode file, and EVERY episode of it has a file (one
+//!   without a file keeps the season, whether it has aired, airs in the future or has no air
+//!   date), so a half-downloaded or still airing season is never cleaned (deleting unmonitors
+//!   the season, so its future episodes would never download); Sonarr's episodes and episode
 //!   files of the season must agree (same file ids, `hasFile` consistent);
 //! - every episode file of the season is watched in Plex section 2 (matched by file path,
 //!   `viewCount > 0` and a `lastViewedAt`), and the most recent `lastViewedAt` among them is
 //!   at least `grace_hours` ago;
 //! - every episode file has a hard-link count of exactly 1 (the torrent's download copy is
 //!   gone: the H&R seeding is over and deleting frees the space);
-//! - it is NOT the highest-numbered season of the series that has any episode file (that one
-//!   always stays: the watchlist's next-season step reads its watched episodes);
 //! - every file is under the series folder and none under the downloads root.
 //!
 //! Action, in this order (a failure stops at that step, never leaving a monitored season
@@ -54,7 +54,7 @@
 //! `jobs.seed_keeper.downloads_root` (default `D:\Media\Downloads`).
 
 use crate::app::AppState;
-use crate::jobs::common::{id_of, job_bool, job_cfg, job_str, parse_iso_utc, unix_now, Quiet};
+use crate::jobs::common::{id_of, job_bool, job_cfg, job_str, unix_now, Quiet};
 use crate::jobs::seed_keeper::{under_root, LinkCounter, Win32Links};
 use crate::jobs::Stop;
 use crate::services::arr_jobs::Arr;
@@ -165,16 +165,11 @@ pub fn season_candidates(
         };
         by_id.insert(id, (season, EpFile { id, path: path.to_string(), size: int(f, "size").unwrap_or(0).max(0) }));
     }
-    let mut highest = by_id.values().map(|(s, _)| *s).max();
-    for e in episodes.iter().filter(|e| id_of(e.get("episodeFileId")).is_some()) {
-        highest = highest.max(int(e, "seasonNumber"));
-    }
-    let Some(highest) = highest else { return Ok(Vec::new()) };
     let seasons: BTreeSet<i64> = episodes
         .iter()
         .filter_map(|e| int(e, "seasonNumber"))
         .chain(by_id.values().map(|(s, _)| *s))
-        .filter(|s| *s >= 1 && *s < highest)
+        .filter(|s| *s >= 1)
         .collect();
     let mut out = Vec::new();
     'season: for s in seasons {
@@ -197,13 +192,10 @@ pub fn season_candidates(
                     referenced.insert(fid);
                     with_files += 1;
                 }
-                (None, _) => {
-                    // A missing episode that has aired (or has no air date): incomplete season.
-                    let aired = text(e, "airDateUtc").and_then(parse_iso_utc);
-                    if aired.is_none_or(|t| t <= now) {
-                        continue 'season;
-                    }
-                }
+                // Any episode without a file (aired, unaired or undated) keeps the season: a
+                // half-downloaded or still airing season is never cleaned (deleting unmonitors
+                // it, so its future episodes would never download).
+                (None, _) => continue 'season,
             }
         }
         if referenced != sfiles.iter().map(|f| f.id).collect::<BTreeSet<_>>() {
@@ -259,21 +251,19 @@ pub fn movie_candidate(m: &Value, downloads_root: &str, views: &Views, now: i64,
     })
 }
 
-/// A Sonarr series (from the list) may have a season below its highest one with files. Only
-/// a shortcut to skip the episode fetches: unknown statistics -> true.
-fn may_have_old_season(series: &Value) -> bool {
+/// A Sonarr series (from the list) may have a season (1 and up) with files. Only a shortcut
+/// to skip the episode fetches: unknown statistics -> true.
+fn may_have_candidate(series: &Value) -> bool {
     let Some(seasons) = series.get("seasons").and_then(Value::as_array) else { return true };
-    let mut with_files = Vec::new();
+    let mut any = false;
     for s in seasons {
         let Some(n) = int(s, "seasonNumber") else { return true };
         match s.get("statistics").and_then(|x| x.get("episodeFileCount")).and_then(Value::as_i64) {
-            Some(c) if c > 0 => with_files.push(n),
-            Some(_) => {}
+            Some(c) => any |= n >= 1 && c > 0,
             None => return true,
         }
     }
-    let top = with_files.iter().copied().max().unwrap_or(0);
-    with_files.iter().any(|n| *n >= 1 && *n < top)
+    any
 }
 
 /// Every file has exactly one link. `Err` says which one does not (or could not be read).
@@ -448,7 +438,7 @@ async fn series_pass(app: &AppState, c: &mut Cleaner, cfg: &Settings, root: &str
     for s in &list {
         let (Some(id), Some(path)) = (id_of(s.get("id")), text(s, "path")) else { continue };
         let title = text(s, "title").unwrap_or("?").to_string();
-        if !may_have_old_season(s) {
+        if !may_have_candidate(s) {
             continue;
         }
         let key = format!("eps-{id}");
@@ -822,7 +812,7 @@ mod tests {
         assert_eq!(muts[2].json(), json!({"episodeFileIds": [111, 112]}));
         assert!(muts[3].body.contains("Am șters sezonul 1 din Show (2,0 GB), l-ai văzut"), "{}", muts[3].body);
         assert!(!season1.exists(), "subtitles and the empty season folder are gone");
-        assert!(w.ep_path(2, 1).exists(), "the last season stays");
+        assert!(w.ep_path(2, 1).exists(), "one deletion per tick: season 2 waits for the next one");
         let refresh = f.find("GET", "/library/sections/2/refresh");
         assert_eq!(refresh.len(), 1);
         assert!(refresh[0].path.contains(&crate::services::arr_jobs::urlencode(&w.series_path.to_string_lossy())));
@@ -831,12 +821,12 @@ mod tests {
 
     #[tokio::test]
     async fn every_unmet_rule_keeps_the_season() {
-        for case in 0..7 {
+        let missing = |air: Value| json!({"id": 13, "seasonNumber": 1, "episodeNumber": 3,
+            "episodeFileId": 0, "hasFile": false, "airDateUtc": air});
+        for case in 0..9 {
+            // Season 1 is the series' only (so last) season: every rule but "last" applies.
             let w = world();
             w.add_season(1, 2);
-            if case != 3 {
-                w.add_season(2, 1);
-            }
             let e2 = w.ep_path(1, 2);
             match case {
                 0 => w.set_view(&e2, 0, 0),                    // one episode unwatched
@@ -845,10 +835,14 @@ mod tests {
                     // still seeding: the download copy is a hard link
                     std::fs::hard_link(&e2, w.dir.join("Downloads-copy.mkv")).unwrap();
                 }
-                3 => {}                                          // season 1 is the last with files
-                4 => w.episodes.lock().unwrap().push(json!({"id": 13, "seasonNumber": 1, "episodeNumber": 3,
-                        "episodeFileId": 0, "hasFile": false, "airDateUtc": PAST})), // aired, missing
+                3 => w.episodes.lock().unwrap().push(missing(json!("2099-01-01T00:00:00Z"))), // still airing
+                4 => w.episodes.lock().unwrap().push(missing(json!(PAST))), // aired, missing
                 5 => w.set_view(&e2, 1, 0),                      // watched but no lastViewedAt
+                6 => w.episodes.lock().unwrap().push(missing(Value::Null)), // missing, no air date
+                7 => {
+                    // Sonarr contradicts itself
+                    w.episodes.lock().unwrap()[1]["hasFile"] = json!(false);
+                }
                 _ => {
                     // not in Plex at all
                     let k = e2.to_string_lossy().to_string();
@@ -875,15 +869,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unaired_episode_without_a_file_does_not_block() {
+    async fn the_last_season_is_deleted_once_watched() {
+        let w = world();
+        w.add_season(1, 1);
+        w.add_season(2, 2);
+        let f = real(&w).await;
+        assert_eq!(f.find("DELETE", "/api/v3/episodefile/bulk")[0].json(), json!({"episodeFileIds": [111]}));
+        // Next tick: season 1 is gone, the last season (2) goes too.
+        let f = real(&w).await;
+        assert_eq!(
+            sequence(&f),
+            ["PUT /api/v3/episode/monitor", "PUT /api/v3/series/4", "DELETE /api/v3/episodefile/bulk", "POST /"],
+            "{:?}",
+            f.mutations()
+        );
+        let muts = f.mutations();
+        assert_eq!(muts[0].json(), json!({"episodeIds": [21, 22], "monitored": false}));
+        let seasons = muts[1].json()["seasons"].clone();
+        assert_eq!(seasons.as_array().unwrap().iter().find(|s| s["seasonNumber"] == 2).unwrap()["monitored"], json!(false));
+        assert_eq!(muts[2].json(), json!({"episodeFileIds": [121, 122]}));
+        assert!(muts[3].body.contains("Am șters sezonul 2 din Show (2,0 GB), l-ai văzut"), "{}", muts[3].body);
+        assert!(!w.ep_path(2, 1).exists() && !w.ep_path(2, 2).exists());
+        let _ = std::fs::remove_dir_all(&w.dir);
+    }
+
+    #[tokio::test]
+    async fn a_watched_single_season_series_is_deleted() {
+        let w = world();
+        w.add_season(1, 2);
+        let f = real(&w).await;
+        assert_eq!(
+            sequence(&f),
+            ["PUT /api/v3/episode/monitor", "PUT /api/v3/series/4", "DELETE /api/v3/episodefile/bulk", "POST /"],
+            "{:?}",
+            f.mutations()
+        );
+        assert_eq!(f.mutations()[2].json(), json!({"episodeFileIds": [111, 112]}));
+        assert!(!w.ep_path(1, 1).exists() && !w.ep_path(1, 2).exists());
+        let _ = std::fs::remove_dir_all(&w.dir);
+    }
+
+    #[tokio::test]
+    async fn a_still_airing_last_season_is_kept() {
         let w = world();
         w.add_season(1, 1);
         w.add_season(2, 1);
-        w.episodes.lock().unwrap().push(json!({"id": 13, "seasonNumber": 1, "episodeNumber": 2,
+        // Season 2's next episode airs in the future: no file yet.
+        w.episodes.lock().unwrap().push(json!({"id": 23, "seasonNumber": 2, "episodeNumber": 2,
             "episodeFileId": 0, "hasFile": false, "airDateUtc": "2099-01-01T00:00:00Z"}));
         let f = real(&w).await;
-        assert_eq!(f.find("PUT", "/api/v3/episode/monitor")[0].json()["episodeIds"], json!([11, 13]));
-        assert_eq!(f.find("DELETE", "/api/v3/episodefile/bulk").len(), 1);
+        assert_eq!(f.find("DELETE", "/api/v3/episodefile/bulk")[0].json(), json!({"episodeFileIds": [111]}));
+        // Next tick: only season 2 is left, and it is still airing.
+        let f = real(&w).await;
+        assert!(f.mutations().is_empty(), "{:?}", f.mutations());
+        assert!(w.ep_path(2, 1).exists());
+        let _ = std::fs::remove_dir_all(&w.dir);
+    }
+
+    #[tokio::test]
+    async fn specials_are_never_a_candidate() {
+        let w = world();
+        w.add_season(0, 2);
+        // The statistics shortcut skips the series (season 0 only)...
+        let f = real(&w).await;
+        assert!(f.mutations().is_empty(), "{:?}", f.mutations());
+        assert!(w.ep_path(0, 1).exists() && w.ep_path(0, 2).exists());
+        // ...and the rules themselves never pick season 0, even fully watched.
+        let views: Views = w.ep_views.lock().unwrap().iter().map(|(p, n, l)| (path_key(p), (*n, *l))).collect();
+        let cands = season_candidates(
+            &w.series_path.to_string_lossy(),
+            &w.dir.join("Downloads").to_string_lossy(),
+            &w.episodes.lock().unwrap(),
+            &w.files.lock().unwrap(),
+            &views,
+            NOW,
+            24 * HOUR,
+        )
+        .unwrap();
+        assert!(cands.is_empty(), "{cands:?}");
         let _ = std::fs::remove_dir_all(&w.dir);
     }
 
@@ -913,6 +976,7 @@ mod tests {
         assert!(f.requests().iter().all(|r| r.method == "GET"));
         let logs = crate::log::captured();
         assert!(logs.iter().any(|l| l.contains("library cleanup (dry-run): would delete season 1 of Show (2.0 GB, 2 episodes)")), "{logs:?}");
+        assert!(logs.iter().any(|l| l.contains("library cleanup (dry-run): would delete season 2 of Show (1.0 GB, 1 episodes)")), "{logs:?}");
         assert!(logs.iter().any(|l| l.contains("library cleanup (dry-run): would delete movie Dune (1.0 GB)")));
         assert!(w.ep_path(1, 1).exists() && w.movie_path().exists());
         // The global dry-run wins over the job's `dry_run: false`.
@@ -1020,13 +1084,16 @@ mod tests {
 
     #[test]
     fn statistics_shortcut() {
-        let s = |v: Value| may_have_old_season(&json!({"seasons": v}));
+        let s = |v: Value| may_have_candidate(&json!({"seasons": v}));
         let st = |n: i64, c: i64| json!({"seasonNumber": n, "statistics": {"episodeFileCount": c}});
-        assert!(!s(json!([st(0, 3), st(1, 5)])));
-        assert!(!s(json!([st(1, 0), st(2, 5)])));
-        assert!(s(json!([st(1, 1), st(2, 5)])));
-        assert!(s(json!([{"seasonNumber": 1}, st(2, 5)])));
-        assert!(may_have_old_season(&json!({})));
+        assert!(s(json!([st(0, 3), st(1, 5)])));
+        assert!(s(json!([st(1, 0), st(2, 5)])));
+        assert!(s(json!([st(1, 4)])), "a single (last) season counts");
+        assert!(!s(json!([st(0, 3), st(1, 0)])), "specials only");
+        assert!(!s(json!([st(1, 0), st(2, 0)])));
+        assert!(!s(json!([])));
+        assert!(s(json!([{"seasonNumber": 1}, st(2, 0)])));
+        assert!(may_have_candidate(&json!({})));
     }
 
     #[tokio::test]
