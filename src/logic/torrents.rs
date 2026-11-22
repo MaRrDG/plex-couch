@@ -140,11 +140,38 @@ pub fn summarize_torrent(t: &Value, title: Option<&str>, seed: Option<&SeedInfo>
     })
 }
 
-/// Pending torrents as `{title, name, remaining}`.
+/// Turns the summary of a ratio boost torrent (`jobs::ratio_boost`, its qBittorrent category)
+/// into its own shape: `ratio_boost: true`, the release name as the title, qBittorrent's
+/// `seeding_time` as `seed_hours` (the job deletes by it), `uploaded` bytes, the job's
+/// `ratio_seed_hours` and `hours_left` until the job deletes it (whole hours, rounded up; 0
+/// while downloading or once due). Never H&R-pending: the job itself seeds it long enough.
+pub fn mark_ratio(summary: &mut Value, t: &Value, target_hours: f64) {
+    let Some(o) = summary.as_object_mut() else { return };
+    let seeded = val::i(t.get("seeding_time")).max(0) as f64 / 3600.0;
+    let complete = is_torrent_complete(val::f(t.get("progress")));
+    let left = if complete { (target_hours - seeded).max(0.0).ceil() } else { 0.0 };
+    o.insert("title".into(), json!(val::s(t, "name")));
+    o.insert("seed_hours".into(), json!(py_round(seeded, 1)));
+    o.insert("hr".into(), json!(if complete { "safe" } else { "downloading" }));
+    o.insert("safe".into(), json!(complete));
+    o.insert("remaining".into(), json!(""));
+    o.insert("watched".into(), Value::Null);
+    o.insert("waiting_watch".into(), json!(false));
+    o.insert("ratio_boost".into(), json!(true));
+    o.insert("uploaded".into(), json!(val::i(t.get("uploaded"))));
+    o.insert("ratio_seed_hours".into(), json!(py_round(target_hours, 1)));
+    o.insert("hours_left".into(), json!(left as i64));
+}
+
+pub fn is_ratio_boost(summary: &Value) -> bool {
+    summary.get("ratio_boost").and_then(Value::as_bool) == Some(true)
+}
+
+/// Pending torrents as `{title, name, remaining}` (never a ratio boost one).
 pub fn hr_warnings(summaries: &[Value]) -> Vec<Value> {
     summaries
         .iter()
-        .filter(|t| t.get("hr").and_then(Value::as_str) == Some("pending"))
+        .filter(|t| !is_ratio_boost(t) && t.get("hr").and_then(Value::as_str) == Some("pending"))
         .map(|t| {
             let name = val::s(t, "name");
             let title = match val::get_truthy(t, "title") {
@@ -524,6 +551,36 @@ mod tests {
         assert_eq!(summarize_torrent(&t, None, Some(&k))["waiting_watch"], json!(true));
         let keys: Vec<&String> = s.as_object().unwrap().keys().collect();
         assert_eq!(keys.last().map(|k| k.as_str()), Some("waiting_watch"));
+    }
+
+    #[test]
+    fn ratio_boost_summary() {
+        const GIB: i64 = 1_073_741_824;
+        let seeding = json!({"name": "Kyoufu.Collector.S01E07.1080p-playWEB", "state": "uploading", "progress": 1, "ratio": 0.3,
+                             "seeding_time": 10 * 3600 + 60, "uploaded": 3 * GIB, "size": 5 * GIB});
+        let mut s = summarize_torrent(&seeding, Some("Some Radarr Title"), None);
+        assert_eq!(s["hr"], json!("pending"), "an unmarked one would be H&R-pending");
+        mark_ratio(&mut s, &seeding, 48.0);
+        assert_eq!(s["title"], json!("Kyoufu.Collector.S01E07.1080p-playWEB"));
+        assert_eq!((s["ratio_boost"].clone(), s["uploaded"].clone(), s["size"].clone()), (json!(true), json!(3 * GIB), json!(5 * GIB)));
+        assert_eq!((s["seed_hours"].clone(), s["ratio_seed_hours"].clone(), s["hours_left"].clone()), (json!(10.0), json!(48.0), json!(38)));
+        assert_eq!((s["hr"].clone(), s["remaining"].clone()), (json!("safe"), json!("")));
+        let dl = json!({"name": "New.Show.S01E01", "state": "downloading", "progress": 0.42, "seeding_time": 0});
+        let mut d = summarize_torrent(&dl, None, None);
+        mark_ratio(&mut d, &dl, 48.0);
+        assert_eq!((d["hr"].clone(), d["progress"].clone(), d["hours_left"].clone()), (json!("downloading"), json!(42.0), json!(0)));
+        let over = json!({"name": "Old", "progress": 1, "seeding_time": 50 * 3600});
+        let mut o = summarize_torrent(&over, None, None);
+        mark_ratio(&mut o, &over, 48.0);
+        assert_eq!(o["hours_left"], json!(0));
+        // The H&R warning ignores ratio torrents and keeps the others as they were.
+        let plain = summarize_torrent(&json!({"name": "A", "state": "stalledUP", "progress": 1, "ratio": 0.0, "seeding_time": 60}), None, None);
+        assert!(plain.get("ratio_boost").is_none());
+        let mut pending_ratio = s.clone();
+        pending_ratio["hr"] = json!("pending");
+        let w = hr_warnings(&[plain, s, pending_ratio]);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0]["name"], json!("A"));
     }
 
     #[test]

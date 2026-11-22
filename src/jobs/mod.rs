@@ -6,6 +6,8 @@
 //!   search), [`strip_dv`] every 5 min, [`seed_keeper`] every 5 min
 //!   (Phase 2b; plan "New behaviour"), [`library_cleanup`] every 5 min (deletes watched
 //!   seasons / movies from the library once the download copy is gone; dry-run by default).
+//! - [`ratio_boost`] every 60 min (off by default): keeps up to 3 fresh freeleech FileList
+//!   torrents seeding in the qBittorrent category `ratio` for 48 h, for the tracker ratio.
 //! - [`convert`]: the TV conversion, batches on request from the PC tab, its revert pass
 //!   every 5 min.
 //! - [`subs`]: one paced Bazarr RO subtitle search every 3 min, next episode first; with
@@ -20,6 +22,7 @@
 pub mod common;
 pub mod convert;
 pub mod library_cleanup;
+pub mod ratio_boost;
 pub mod seed_keeper;
 pub mod strip_dv;
 pub mod subs;
@@ -86,6 +89,7 @@ pub fn spawn_all(app: Arc<AppState>, stop: Stop) {
     strip_dv::spawn(app.clone(), stop.clone());
     seed_keeper::spawn(app.clone(), stop.clone());
     library_cleanup::spawn(app.clone(), stop.clone());
+    ratio_boost::spawn(app.clone(), stop.clone());
     convert::spawn(app.clone(), stop.clone());
     subs::spawn(app, stop);
 }

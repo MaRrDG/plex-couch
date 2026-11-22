@@ -642,11 +642,35 @@
       h('div', 'li-head', h('span', 'tile-label', t.title || ''), h('span', 'data', value)),
       bar(pct, tone));
   }
+  // A torrent the ratio boost job keeps seeding (freeleech, deleted by the job after N h).
+  function ratioRow(t) {
+    let value, pct;
+    if (t.hr === 'downloading') {
+      value = `se descarcă, ${n0.format(t.progress || 0)}%`;
+      pct = t.progress;
+    } else {
+      const left = t.hours_left || 0;
+      value = `ai urcat ${gb(t.uploaded)} · ${left > 0 ? `mai stă ${n0.format(left)}${NBSP}h` : 'se șterge curând'}`;
+      pct = t.ratio_seed_hours ? (t.seed_hours || 0) / t.ratio_seed_hours * 100 : 100;
+    }
+    return h('div', 'li',
+      h('div', 'li-head', h('span', 'tile-label', t.title || ''), h('span', 'data', value)),
+      bar(pct, ''));
+  }
   function renderSeed(list) {
     const box = $('seed');
     if (list == null) return fill(box, card(down('qBittorrent'), true));
-    if (!list.length) return fill(box, card('Niciun torrent FileList la seed.'));
-    fill(box, h('div', 'group', ...list.map(seedRow)));
+    const ratio = list.filter((t) => t.ratio_boost);
+    const hr = list.filter((t) => !t.ratio_boost);
+    const main = hr.length ? h('div', 'group', ...hr.map(seedRow)) : card('Niciun torrent FileList la seed.');
+    if (!ratio.length) return fill(box, main);
+    const title = h('span', 'body-strong', 'Pentru rație');
+    title.setAttribute('role', 'heading');
+    title.setAttribute('aria-level', '3');
+    const hours = ratio[0].ratio_seed_hours || 48;
+    fill(box, main,
+      h('div', 'sec-head', title, h('span', 'meta muted', `freeleech, ${n0.format(hours)}${NBSP}h`)),
+      h('div', 'group', ...ratio.map(ratioRow)));
   }
 
   // ---------- Conversie pentru TV: the batch status (GET /api/convert, cheap, every poll) ----------
