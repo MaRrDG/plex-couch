@@ -152,10 +152,11 @@ still kept).
   itself, once the seed keeper has removed the download copy. At most one season or one movie
   per run.
   - A season (1 and up; specials never) of a Sonarr series goes when it is complete on disk
-    (every aired episode has a file), every episode file is watched in Plex and the last one
-    was watched at least `grace_hours` (24) ago, every file has a hard-link count of 1 (no
-    torrent copy left), and it is not the series' highest season with files (that one always
-    stays for the next-season check). Sonarr first unmonitors the season and its episodes, then
+    (every episode has a file: one missing episode, aired, still to air or undated, keeps the
+    season, so a still airing season is never unmonitored), every episode file is watched in
+    Plex and the last one was watched at least `grace_hours` (24) ago, and every file has a
+    hard-link count of 1 (no torrent copy left). The series' last season is no exception: new
+    seasons come from the Plex Watchlist. Sonarr first unmonitors the season and its episodes, then
     deletes the files; the subtitle sidecars of those videos (`.srt`, `.ass`, `.ssa`, `.sub`,
     `.idx`, `.vtt`) and the then empty season folder are removed, and Plex refreshes the series.
   - A Radarr movie goes when its file is watched in Plex at least `grace_hours` ago and has a
