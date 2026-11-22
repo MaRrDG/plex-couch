@@ -85,6 +85,22 @@
       "translate": true,
       "translate_per_day": 40,
       "translate_notify": true
+    },
+    "ratio_boost": {
+      "enabled": false,
+      "dry_run": true,
+      "max_active": 3,
+      "min_size_gb": 3,
+      "max_size_gb": 30,
+      "max_age_hours": 6,
+      "min_leechers": 5,
+      "min_score": 0.25,
+      "seed_hours": 48,
+      "stall_hours": 24,
+      "min_free_gb": 100,
+      "category": "ratio",
+      "save_path": "",
+      "indexer_id": null
     }
   }
 }

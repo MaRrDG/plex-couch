@@ -13,6 +13,8 @@
 //!                                 {"path": "D:\\Media\\Seriale", "arr": "sonarr", "section": 2}]},
 //!   "seed_keeper": {"downloads_root": "D:\\Media\\Downloads"},
 //!   "library_cleanup": {"enabled": true, "dry_run": true, "grace_hours": 24},
+//!   "ratio_boost": {"enabled": false, "dry_run": true, "max_active": 3, "seed_hours": 48,
+//!                   "category": "ratio", "save_path": "", "indexer_id": null},
 //!   "convert":     {"ffmpeg_bin": "", "tmp_dir": "D:\\Media\\Downloads\\.reencode", "section": 2,
 //!                   "movie_section": 1},
 //!   "subs":        {"section": 2, "movie_section": 1, "translate": true, "translate_per_day": 40,

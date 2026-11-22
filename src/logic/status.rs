@@ -9,7 +9,7 @@ use crate::app::AppState;
 use crate::logic::images::poster_url;
 use crate::logic::movies::{bazarr_ro_map, queue_movie_ids, summarize_library, summarize_queue_record, summarize_waiting};
 use crate::logic::power::{is_tv_player, power_status};
-use crate::logic::torrents::{hr_warnings, sort_torrents, summarize_torrent, torrent_title, torrent_title_map, SeedInfo};
+use crate::logic::torrents::{hr_warnings, mark_ratio, sort_torrents, summarize_torrent, torrent_title, torrent_title_map, SeedInfo};
 use crate::log_debug;
 use crate::services::{UpResult, UpstreamError};
 use serde_json::{json, Map, Value};
@@ -48,20 +48,42 @@ async fn until<T>(deadline: tokio::time::Instant, name: &str, f: impl Future<Out
     }
 }
 
-/// The seeding list: FileList torrents with Radarr titles and the seed keeper's view.
+/// The ratio boost's qBittorrent category and seeding hours (`jobs::ratio_boost`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RatioView {
+    pub category: String,
+    pub seed_hours: f64,
+}
+
+pub fn ratio_view(app: &AppState) -> RatioView {
+    let s = crate::jobs::ratio_boost::settings(app);
+    RatioView { category: s.category, seed_hours: s.seed_secs as f64 / 3600.0 }
+}
+
+/// The seeding list: FileList torrents with Radarr titles and the seed keeper's view; the
+/// ratio boost's torrents (its category) are marked by [`mark_ratio`] instead.
 pub fn build_torrents(
     torrents: &[Value],
     history: Option<&[Value]>,
     queue: Option<&[Value]>,
     movies: Option<&[Value]>,
     seeds: &HashMap<String, SeedInfo>,
+    ratio: Option<&RatioView>,
 ) -> Vec<Value> {
     let titles = torrent_title_map(history, queue, movies);
     let mut out: Vec<Value> = torrents
         .iter()
         .map(|t| {
             let hash = t.get("hash").and_then(Value::as_str).unwrap_or("").to_lowercase();
-            summarize_torrent(t, Some(&torrent_title(t, Some(&titles))), seeds.get(&hash))
+            let cat = t.get("category").and_then(Value::as_str).unwrap_or("");
+            match ratio.filter(|r| !r.category.is_empty() && r.category == cat) {
+                Some(r) => {
+                    let mut s = summarize_torrent(t, None, None);
+                    mark_ratio(&mut s, t, r.seed_hours);
+                    s
+                }
+                None => summarize_torrent(t, Some(&torrent_title(t, Some(&titles))), seeds.get(&hash)),
+            }
         })
         .collect();
     sort_torrents(&mut out);
@@ -104,6 +126,7 @@ pub async fn status(app: &Arc<AppState>) -> Value {
         queue.as_deref(),
         movies.as_deref(),
         &seed_snapshot(app),
+        Some(&ratio_view(app)),
     );
     let ro_map = bazarr.as_deref().map(bazarr_ro_map);
     let queue_ids = queue_movie_ids(queue.as_deref().unwrap_or(&[]));
@@ -459,13 +482,45 @@ mod tests {
         let raw = [json!({"hash": H1, "name": "X.2020.1080p", "state": "stalledUP", "progress": 1, "ratio": 0.1, "seeding_time": 60})];
         let mut seeds = HashMap::new();
         seeds.insert(H1.to_string(), SeedInfo { seconds: Some(50.0 * 3600.0), watched: Some(false), waiting_watch: Some(true) });
-        let t = build_torrents(&raw, None, None, None, &seeds);
+        let t = build_torrents(&raw, None, None, None, &seeds, None);
         assert_eq!((t[0]["hr"].clone(), t[0]["watched"].clone(), t[0]["waiting_watch"].clone(), t[0]["seed_hours"].clone()),
                    (json!("safe"), json!(false), json!(true), json!(50.0)));
         // upper-case hashes from qBittorrent still match the lower-case ledger keys
         let up = [json!({"hash": H1.to_uppercase(), "progress": 1, "ratio": 0.1})];
-        assert_eq!(build_torrents(&up, None, None, None, &seeds)[0]["waiting_watch"], json!(true));
-        assert_eq!(build_torrents(&raw, None, None, None, &HashMap::new())[0]["hr"], json!("pending"));
+        assert_eq!(build_torrents(&up, None, None, None, &seeds, None)[0]["waiting_watch"], json!(true));
+        assert_eq!(build_torrents(&raw, None, None, None, &HashMap::new(), None)[0]["hr"], json!("pending"));
+    }
+
+    #[test]
+    fn ratio_torrents_are_marked_by_category() {
+        let raw = [
+            json!({"hash": H1, "name": "X.2020.1080p", "category": "radarr", "state": "stalledUP", "progress": 1, "ratio": 0.1, "seeding_time": 60}),
+            json!({"hash": H2, "name": "Fresh.Show.S01E07.1080p-GRP", "category": "ratio", "state": "uploading", "progress": 1,
+                   "ratio": 0.4, "seeding_time": 6 * 3600, "uploaded": 2_000_000_000i64, "size": 5_000_000_000i64}),
+        ];
+        let mut seeds = HashMap::new();
+        seeds.insert(H2.to_string(), SeedInfo { seconds: Some(1.0), watched: Some(false), waiting_watch: Some(true) });
+        let rv = RatioView { category: "ratio".into(), seed_hours: 48.0 };
+        let t = build_torrents(&raw, None, None, None, &seeds, Some(&rv));
+        let by: HashMap<&str, &Value> = t.iter().map(|x| (x["name"].as_str().unwrap(), x)).collect();
+        let r = by["Fresh.Show.S01E07.1080p-GRP"];
+        assert_eq!((r["ratio_boost"].clone(), r["title"].clone(), r["seed_hours"].clone(), r["hours_left"].clone(), r["uploaded"].clone()),
+                   (json!(true), json!("Fresh.Show.S01E07.1080p-GRP"), json!(6.0), json!(42), json!(2_000_000_000i64)));
+        assert_eq!(r["waiting_watch"], json!(false), "the seed keeper's view is not used");
+        let x = by["X.2020.1080p"];
+        assert!(x.get("ratio_boost").is_none());
+        assert_eq!(x["hr"], json!("pending"));
+        assert_eq!(hr_warnings(&t).len(), 1, "only the radarr one warns");
+        // Without the view nothing is marked (and the ratio one would warn).
+        let plain = build_torrents(&raw, None, None, None, &HashMap::new(), None);
+        assert!(plain.iter().all(|x| x.get("ratio_boost").is_none()));
+        assert_eq!(hr_warnings(&plain).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ratio_view_follows_the_config() {
+        let app = testutil::app_with(testutil::config(json!({"jobs": {"ratio_boost": {"category": "boost", "seed_hours": 72}}})), Default::default());
+        assert_eq!(ratio_view(&app), RatioView { category: "boost".into(), seed_hours: 72.0 });
     }
 
     #[tokio::test]
@@ -480,6 +535,7 @@ mod tests {
                                             "size_gb": 19.0, "ro_subs": true}));
         assert!(String::from_utf8(crate::json::dumps(&st["library"])).unwrap().contains("\"size_gb\": 19.0"));
         assert!(st["now_playing"][0]["position"].as_i64().unwrap() >= 2843);
-        assert_eq!(st["torrents"].as_array().unwrap().len(), 3);
+        assert_eq!(st["torrents"].as_array().unwrap().len(), 4, "three H&R torrents and one of the ratio boost");
+        assert_eq!(st["hr_warnings"].as_array().unwrap().len(), 1);
     }
 }

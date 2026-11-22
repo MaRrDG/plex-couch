@@ -1,5 +1,6 @@
-//! Job-only qBittorrent calls for the seed keeper and the TV conversion: all torrents,
-//! tracker statuses, file lists, delete with `deleteFiles=true`. Logs in on HTTP 403 and
+//! Job-only qBittorrent calls for the seed keeper, the TV conversion and the ratio boost: all
+//! torrents, tracker statuses, file lists, delete with `deleteFiles=true`, categories and
+//! adding a torrent by URL (the URL is never logged: it may carry an indexer key). Logs in on HTTP 403 and
 //! retries once (spec 5.5); the SID cookie is kept in memory. Tracker URLs are never stored,
 //! logged or returned: only "is FileList" and the status leave this module.
 
@@ -128,6 +129,39 @@ impl QbitJobs {
     pub async fn delete_with_files(&self, hash: &str) -> UpResult<()> {
         let form = format!("hashes={}&deleteFiles=true", urlencode(hash));
         self.call(Method::POST, "/api/v2/torrents/delete", Some(form)).await?;
+        Ok(())
+    }
+
+    /// `GET /api/v2/torrents/categories`: the category names.
+    pub async fn categories(&self) -> UpResult<Vec<String>> {
+        let b = self.call(Method::GET, "/api/v2/torrents/categories", None).await?;
+        match serde_json::from_slice::<Value>(&b) {
+            Ok(Value::Object(m)) => Ok(m.keys().cloned().collect()),
+            _ => Err(UpstreamError::Body),
+        }
+    }
+
+    /// `POST /api/v2/torrents/createCategory` `category=<name>&savePath=<path>`.
+    pub async fn create_category(&self, name: &str, save_path: &str) -> UpResult<()> {
+        let form = format!("category={}&savePath={}", urlencode(name), urlencode(save_path));
+        self.call(Method::POST, "/api/v2/torrents/createCategory", Some(form)).await?;
+        Ok(())
+    }
+
+    /// `POST /api/v2/torrents/add` with `urls=<url>`, the category, save path and tags. qBittorrent
+    /// answers `Fails.` (older versions, HTTP 200) or a 4xx when it refuses the torrent.
+    pub async fn add_url(&self, url: &str, category: &str, save_path: &str, tags: &str) -> UpResult<()> {
+        let form = format!(
+            "urls={}&category={}&savepath={}&tags={}",
+            urlencode(url),
+            urlencode(category),
+            urlencode(save_path),
+            urlencode(tags)
+        );
+        let b = self.call(Method::POST, "/api/v2/torrents/add", Some(form)).await?;
+        if String::from_utf8_lossy(&b).trim().eq_ignore_ascii_case("fails.") {
+            return Err(UpstreamError::Other("qBittorrent refused the torrent"));
+        }
         Ok(())
     }
 }

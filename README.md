@@ -165,6 +165,29 @@ still kept).
     check keeps the item; files under the downloads folder are never touched. Each deletion
     sends "Am șters sezonul N din <serial> (X,X GB), l-ai văzut" / "Am șters filmul <titlu>
     (X,X GB), l-ai văzut".
+- **Ratio boost** (every 60 minutes, first run 6 minutes after start; **off and dry-run by
+  default**: set `jobs.ratio_boost.enabled` to `true`, it then only logs "ratio boost (dry-run):
+  would add ..." until `dry_run` is `false`): raises the FileList ratio by keeping up to
+  `max_active` (3) freshly uploaded **freeleech** FileList torrents seeding in the qBittorrent
+  category `ratio` (saved under `<downloads root>\ratio`, tag `plex-couch-ratio`). Behind CGNAT
+  the PC only uploads to connectable peers, so it picks fresh torrents with many leechers and
+  few seeders.
+  - Each run, a torrent of that category that has seeded `seed_hours` (48) is deleted with its
+    files ("Am terminat seed-ul pentru rație: <nume> — ai urcat X,X GB"), and one still
+    incomplete `stall_hours` (24) after it was added is deleted too. No torrent of any other
+    category is ever touched (the job refuses to run with the category `radarr` or `sonarr`),
+    and the seed keeper never touches this category.
+  - With a free slot, it reads the newest 100 releases of the FileList indexer in Prowlarr (found
+    by name, or `indexer_id`) and takes at most one per run: freeleech only, at most
+    `max_age_hours` (6) old, `min_size_gb`-`max_size_gb` (3-30 GB), at least one seeder and
+    `min_leechers` (5) leechers, score `leechers / (seeders + 1)` (doubled for double upload) at
+    least `min_score` (0.25), not already in qBittorrent (by name) and not taken before
+    (`state.local.json`, `ratio_boost.grabbed`, 7 days). The best score wins, as long as at least
+    `min_free_gb` (100 GB) stays free on the drive after it. ntfy: "Am luat la seed pentru
+    rație: <titlu> (X,X GB, L leecheri / S seederi)".
+  - The PC tab lists them under the seed list as "Pentru rație" ("se descarcă, N%" / "ai urcat
+    X,X GB · mai stă N h"), never in the hit & run list or warning.
+  - Prowlarr's download link carries its API key: it is passed to qBittorrent only, never logged.
 
 - **Seriale tab**: every Sonarr series with files as a poster grid (Sonarr's media covers through
   `/img/series/<id>`), with "N nevăzute" (Plex's watched state) and an amber marker with the
@@ -391,6 +414,11 @@ against the config file's folder; give the `jobs` paths in full. The app writes 
 | `jobs.library_cleanup.enabled` | Run the library cleanup at all (default `true`). |
 | `jobs.library_cleanup.dry_run` | Only log what the library cleanup would delete (default `true`; the global dry-run also applies). |
 | `jobs.library_cleanup.grace_hours` | Hours since the last watch before a season or movie may be deleted (default `24`). |
+| `jobs.ratio_boost.enabled` / `.dry_run` | Run the ratio boost at all (default `false`) / only log what it would add or delete (default `true`; the global dry-run also applies). |
+| `jobs.ratio_boost.max_active`, `.seed_hours`, `.stall_hours` | Torrents seeding at once (`3`), hours each seeds after completing (`48`), hours before an incomplete one is dropped (`24`). |
+| `jobs.ratio_boost.min_size_gb`, `.max_size_gb`, `.max_age_hours`, `.min_leechers`, `.min_score` | The release filter (`3`, `30`, `6`, `5`, `0.25`; score = leechers / (seeders + 1), doubled for double upload). |
+| `jobs.ratio_boost.min_free_gb` | GB that must stay free on the save path's drive after a download (`100`). |
+| `jobs.ratio_boost.category`, `.save_path`, `.indexer_id` | qBittorrent category (`ratio`; never `radarr`/`sonarr`), its folder (empty = `<downloads_root>\<category>`), the Prowlarr indexer id (empty = the one named FileList). |
 | `jobs.subs.auto_translate` | Also translate missing RO subtitles on its own, after a provider search (default `false`; manual requests from Seriale / Filme work either way). The old key `jobs.subs.translate` is read as its alias when `auto_translate` is missing. |
 | `jobs.subs.translate_per_day` | Translations started per local day at most, manual and automatic together (default `40`). |
 | `jobs.subs.translate_notify` | ntfy when a translation is done or a manual one fails (default `true`). |
@@ -419,8 +447,8 @@ What you get: "Film gata" when Radarr finishes a new movie (right away once Baza
 Romanian subtitle, otherwise after `ready_wait_minutes`), "Spațiu puțin" once when the drive of
 Radarr's root folder drops below `disk_min_gb` free (again only after it has gone back above
 `disk_min_gb + 10`), "Oprire după film", "Sezon nou" from the next-season job and the
-"Watchlist" warning from the Sonarr cleanup, and "Bibliotecă" when the library cleanup
-deletes a watched season or movie. Movies already in the library when notifications
+"Watchlist" warning from the Sonarr cleanup, "Bibliotecă" when the library cleanup
+deletes a watched season or movie, and "Rație" when the ratio boost takes or drops a torrent. Movies already in the library when notifications
 are first turned on never notify. What was already sent is remembered in `state.local.json` next
 to the config (git-ignored), so a restart does not repeat anything. The `notifications` block in
 the config sets `server` (for a self-hosted ntfy), `disk_min_gb` and `ready_wait_minutes`.

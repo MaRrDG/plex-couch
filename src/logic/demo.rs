@@ -2,7 +2,7 @@
 //! no secrets. Posters are SVGs served from the same `/img/...` URLs the real app proxies.
 
 use crate::logic::images::poster_url;
-use crate::logic::torrents::{hr_warnings, sort_torrents, summarize_torrent, torrent_title, torrent_title_map};
+use crate::logic::torrents::{hr_warnings, mark_ratio, sort_torrents, summarize_torrent, torrent_title, torrent_title_map};
 use serde_json::{json, Value};
 
 /// radarr id -> (title, year, top colour, bottom colour, ink colour, serif)
@@ -130,8 +130,10 @@ fn demo_movie(rid: u32, extra: Value) -> Value {
 const H_DUNE: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 const H_PAST: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
 const H_ANAT: &str = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+const H_RATIO: &str = "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4";
 
-/// The three demo torrents through the real title-map, summarize and sort functions.
+/// The three demo torrents through the real title-map, summarize and sort functions, plus one
+/// of the ratio boost (marked like the status does).
 pub fn demo_torrents() -> Vec<Value> {
     let raw = [
         json!({"hash": H_DUNE, "name": "Dune.Part.Two.2024.2160p.UHD.BluRay.x265-GROUP",
@@ -148,6 +150,12 @@ pub fn demo_torrents() -> Vec<Value> {
     let titles = torrent_title_map(Some(&history), Some(&queue), Some(&movies));
     let mut list: Vec<Value> =
         raw.iter().map(|t| summarize_torrent(t, Some(&torrent_title(t, Some(&titles))), None)).collect();
+    let ratio = json!({"hash": H_RATIO, "name": "Kyoufu.Collector.S01E07.1080p.WEB.H264-playWEB", "category": "ratio",
+                       "state": "uploading", "progress": 1, "ratio": 0.8, "seeding_time": 17 * 3600,
+                       "uploaded": 4_080_218_931i64, "size": 5_100_273_664i64});
+    let mut r = summarize_torrent(&ratio, None, None);
+    mark_ratio(&mut r, &ratio, 48.0);
+    list.push(r);
     sort_torrents(&mut list);
     list
 }
@@ -217,7 +225,8 @@ mod tests {
     fn demo_torrents_shape() {
         let t = demo_torrents();
         let titles: Vec<&str> = t.iter().map(|x| x["title"].as_str().unwrap()).collect();
-        assert_eq!(titles, ["Dune: Part Two", "Anatomy of a Fall", "Past Lives"]);
+        assert_eq!(titles, ["Dune: Part Two", "Anatomy of a Fall", "Kyoufu.Collector.S01E07.1080p.WEB.H264-playWEB", "Past Lives"]);
+        assert_eq!((t[2]["ratio_boost"].clone(), t[2]["hours_left"].clone()), (json!(true), json!(31)));
         assert_eq!(t[0]["remaining"], json!("mai are nevoie de 36 h sau ratio 1"));
         assert_eq!(hr_warnings(&t).len(), 1);
     }

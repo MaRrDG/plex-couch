@@ -1005,6 +1005,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ratio_boost_category_is_never_touched() {
+        // A FileList torrent of the ratio boost (category `ratio`, under the downloads root),
+        // H&R long done and "watched": the seed keeper keeps it; the ratio boost owns it.
+        let mut w = world();
+        *w.plex_movie_views.get_mut().unwrap() = 1;
+        let mut t = torrent("ratio", "stalledUP", 999_999, 5.0);
+        t["content_path"] = json!("D:\\Media\\Downloads\\ratio\\Dune.2021.2160p");
+        t["save_path"] = json!("D:\\Media\\Downloads\\ratio");
+        *w.torrent.get_mut().unwrap() = t;
+        let (f, a, _w, mut k) = setup(w, false).await;
+        at(&a, &mut k, 0.0).await;
+        at(&a, &mut k, 400.0).await;
+        assert!(deletes(&f).is_empty());
+        assert!(f.find("GET", "/api/v3/").is_empty(), "never mapped to Radarr/Sonarr");
+    }
+
+    #[tokio::test]
     async fn sonarr_all_episodes_watched_deletes_one_unwatched_keeps() {
         for (watched, expect) in [(vec![1, 2], 1), (vec![1], 0)] {
             let mut w = world();
