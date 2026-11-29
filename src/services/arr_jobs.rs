@@ -247,6 +247,13 @@ impl Arr {
         self.send(Method::DELETE, &format!("/movie/{id}?deleteFiles=true&addImportListExclusion=true"), None).await?;
         Ok(())
     }
+
+    /// Radarr `DELETE /movie/<id>?deleteFiles=true&addImportExclusion=false`: the movie and
+    /// its folder, no exclusion (putting it back on the Watchlist adds it again).
+    pub async fn delete_movie(&self, id: i64) -> UpResult<()> {
+        self.send(Method::DELETE, &format!("/movie/{id}?deleteFiles=true&addImportExclusion=false"), None).await?;
+        Ok(())
+    }
 }
 
 /// Percent-encode a query value (RFC 3986 unreserved characters stay).

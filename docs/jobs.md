@@ -27,6 +27,25 @@ still kept).
     - a series is deleted only after it was missing from at least 2 successful fetches at
       least 5 minutes apart;
     - if more than 2 series would go in one run, none is deleted and one ntfy warning is sent.
+  - **Radarr cleanup**: a movie that was on the Plex Watchlist and is no longer on it is
+    deleted from Radarr together with its files (`deleteFiles=true`, no import exclusion, so
+    putting it back on the Watchlist adds it again), and you get "Am șters filmul <titlu>
+    (<an>), l-ai scos din Watchlist". The seed keeper then removes the torrent under its own
+    rules, since the movie is gone from Radarr. Radarr's own clean
+    (`listSyncLevel=removeAndDelete`) never gets to run: it runs only on a full
+    `ImportListSync`, which skips lists synced recently, and the forced per-list sync above
+    keeps the Plex list recent. Same guards as the Sonarr cleanup, kept apart from it
+    (`seen_tmdb`, `missing_movies`, `movie_cap_warned` under `watchlist` in the state file):
+    - only movies whose tmdb id was seen on the Watchlist at least once; a movie added to
+      Radarr by hand is never touched. No tag is needed: Radarr's Plex list sets none, so
+      seen-on-the-Watchlist is the gate. After an upgrade the first run only records ids;
+    - a movie still counts as on the list when its tmdb or imdb id or its title (without a
+      trailing `(year)`) matches a Watchlist movie;
+    - nothing is deleted when the Watchlist fetch failed, was partial or shifted while paging,
+      is empty, has a movie without a tmdb id, or when Radarr or the state file cannot be read;
+    - a movie is deleted only after it was missing from at least 2 successful fetches at least
+      5 minutes apart;
+    - if more than 2 movies would go in one run, none is deleted and one ntfy warning is sent.
   - **Next season**: for a show from the Watchlist that is still on it, once every episode but
     the last 2 of the highest monitored season is watched in Plex and the next season has aired
     episodes, that season is monitored, searched (`SeasonSearch`, if an aired episode has no
