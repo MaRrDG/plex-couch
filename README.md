@@ -188,6 +188,19 @@ still kept).
     rație: <titlu> (X,X GB, L leecheri / S seederi)".
   - The PC tab lists them under the seed list as "Pentru rație" ("se descarcă, N%" / "ai urcat
     X,X GB · mai stă N h"), never in the hit & run list or warning.
+  - **Event mode**: FileList's site-wide "GLOBAL FREELEECH" / "GLOBAL DOUBLE UPLOAD" events do
+    not show in Prowlarr's per-release flags, so the owner switches the job into event mode
+    from Acasă ("Eveniment FileList" card, shown while the job is enabled: "Freeleech global" /
+    "Double upload global", 1, 2, 3 or 7 days). It is kept in `state.local.json`
+    (`ratio_boost.event`: `started`, `until`, `freeleech`, `double_upload`), survives restarts,
+    wakes the job at once and ends by itself at `until` (or with "Oprește evenimentul"). While
+    it runs, up to `event_max_active` (7) torrents seed; a global freeleech also takes releases
+    without the `freeleech` flag, a global double upload doubles every score (alone it keeps
+    the freeleech rule). When it ends nothing is deleted early: the extra torrents seed out
+    their `seed_hours` and nothing new is taken until fewer than `max_active` remain. API:
+    `POST /api/ratio/event` `{"hours": 1-168, "freeleech": bool, "double_upload": bool}`,
+    `POST /api/ratio/event/stop`; `/api/status` carries `ratio_boost` (`enabled`, `max_active`,
+    `event_max_active`, `event`).
   - Prowlarr's download link carries its API key: it is passed to qBittorrent only, never logged.
 
 - **Seriale tab**: every Sonarr series with files as a poster grid (Sonarr's media covers through
@@ -417,6 +430,7 @@ against the config file's folder; give the `jobs` paths in full. The app writes 
 | `jobs.library_cleanup.grace_hours` | Hours since the last watch before a season or movie may be deleted (default `24`). |
 | `jobs.ratio_boost.enabled` / `.dry_run` | Run the ratio boost at all (default `false`) / only log what it would add or delete (default `true`; the global dry-run also applies). |
 | `jobs.ratio_boost.max_active`, `.seed_hours`, `.stall_hours` | Torrents seeding at once (`3`), hours each seeds after completing (`48`), hours before an incomplete one is dropped (`24`). |
+| `jobs.ratio_boost.event_max_active` | Torrents seeding at once while a FileList event set from Acasă runs (`7`, never fewer than `max_active`). |
 | `jobs.ratio_boost.min_size_gb`, `.max_size_gb`, `.max_age_hours`, `.min_leechers`, `.min_score` | The release filter (`3`, `30`, `6`, `5`, `0.25`; score = leechers / (seeders + 1), doubled for double upload). |
 | `jobs.ratio_boost.min_free_gb` | GB that must stay free on the save path's drive after a download (`100`). |
 | `jobs.ratio_boost.category`, `.save_path`, `.indexer_id` | qBittorrent category (`ratio`; never `radarr`/`sonarr`), its folder (empty = `<downloads_root>\<category>`), the Prowlarr indexer id (empty = the one named FileList). |

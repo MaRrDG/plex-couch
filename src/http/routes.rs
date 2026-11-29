@@ -348,6 +348,18 @@ async fn app_post(r: &mut Req, ctx: &ConnCtx, rc: &mut ReqCtx) -> Option<Respons
             let (code, out) = crate::jobs::convert::api_stop(app);
             json(rc, code, &out, &[])
         }
+        "/api/ratio/event" => {
+            let flag = |k: &str| body.get(k).and_then(Value::as_bool).unwrap_or(false);
+            let hours = body.get("hours").and_then(Value::as_f64).unwrap_or(0.0);
+            log_info!("action ratio/event {hours} h freeleech {} double_upload {} from {ip}", flag("freeleech"), flag("double_upload"));
+            let (code, out) = crate::jobs::ratio_boost::api_event_start(app, &body, crate::jobs::common::unix_now() as i64);
+            json(rc, code, &out, &[])
+        }
+        "/api/ratio/event/stop" => {
+            log_info!("action ratio/event/stop from {ip}");
+            let (code, out) = crate::jobs::ratio_boost::api_event_stop(app, crate::jobs::common::unix_now() as i64);
+            json(rc, code, &out, &[])
+        }
         "/api/subs/translate" | "/api/subs/translate/cancel" => {
             let num = |k: &str| body.get(k).and_then(Value::as_i64).unwrap_or(0);
             let ids = body.get("episodeIds").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);

@@ -387,6 +387,54 @@ fn convert_in_demo() {
 }
 
 #[test]
+fn ratio_event_routes() {
+    let dir = temp_dir("ratio");
+    std::fs::write(dir.join("cfg.json"), json!({"jobs": {"ratio_boost": {"enabled": true}}}).to_string()).unwrap();
+    let srv = TestServer::start(Setup { dir: Some(dir), opts: AppOptions { dry_run: true, ..Default::default() }, ..Default::default() });
+    let set = json!({"hours": 48, "freeleech": true, "double_upload": true});
+    // login and CSRF like every other route
+    assert_eq!(srv.req("POST", "/api/ratio/event").json(set.clone()).send().status, 401);
+    assert_eq!(srv.req("POST", "/api/ratio/event/stop").send().status, 401);
+    let tok = srv.app.new_session(None);
+    let r = srv.req("POST", "/api/ratio/event").cookie(&tok).no_csrf().json(set.clone()).send();
+    assert_eq!((r.status, r.json()), (403, json!({"error": "Cerere respinsă (CSRF)."})));
+    // validation
+    for (body, msg) in [
+        (json!({"hours": 0, "freeleech": true}), "Durata trebuie să fie între 1 oră și 7 zile."),
+        (json!({"hours": 169, "freeleech": true}), "Durata trebuie să fie între 1 oră și 7 zile."),
+        (json!({"hours": 24, "freeleech": false, "double_upload": false}), "Alege freeleech, double upload sau amândouă."),
+        (json!({"hours": "24", "freeleech": true}), "Cerere invalidă."),
+        (json!({"hours": 24, "double_upload": 1}), "Cerere invalidă."),
+    ] {
+        let r = srv.req("POST", "/api/ratio/event").cookie(&tok).json(body.clone()).send();
+        assert_eq!((r.status, r.json()), (400, json!({"error": msg})), "{body}");
+    }
+    let state = |srv: &TestServer| -> Value {
+        std::fs::read(srv.app.state_file.path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+    };
+    assert!(state(&srv)["ratio_boost"].get("event").is_none());
+    // set: saved, in the answer and in the status
+    let r = srv.req("POST", "/api/ratio/event").cookie(&tok).json(set).send();
+    assert_eq!(r.status, 200, "{}", r.text());
+    let ev = r.json()["ratio_boost"]["event"].clone();
+    assert_eq!((ev["freeleech"].clone(), ev["double_upload"].clone(), ev["max_active"].clone()), (json!(true), json!(true), json!(7)));
+    assert_eq!(ev["until"].as_i64().unwrap() - ev["started"].as_i64().unwrap(), 48 * 3600);
+    assert_eq!(state(&srv)["ratio_boost"]["event"]["until"], ev["until"]);
+    // stop: gone
+    let r = srv.req("POST", "/api/ratio/event/stop").cookie(&tok).send();
+    assert_eq!((r.status, r.json()["ratio_boost"]["event"].clone()), (200, Value::Null));
+    assert!(state(&srv)["ratio_boost"].get("event").is_none());
+    // demo: accepted, nothing written
+    let demo = TestServer::start(Setup { pin: None, opts: AppOptions { demo: true, ..Default::default() }, ..Default::default() });
+    let r = demo.req("POST", "/api/ratio/event").json(json!({"hours": 24, "freeleech": true})).send();
+    assert_eq!((r.status, r.json()["demo"].clone()), (200, json!(true)));
+    assert_eq!(demo.req("POST", "/api/ratio/event/stop").send().status, 200);
+    assert!(!demo.app.state_file.path().exists());
+    let st = demo.req("GET", "/api/status").send().json();
+    assert_eq!((st["ratio_boost"]["enabled"].clone(), st["ratio_boost"]["event"]["max_active"].clone()), (json!(true), json!(7)));
+}
+
+#[test]
 fn install_page_redirects_and_ca() {
     let d = temp_dir("inst");
     let ca = d.join("ca.crt");

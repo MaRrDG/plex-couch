@@ -26,6 +26,7 @@
   let segment = 'lib';
   let convertBusy = false;
   let subsBusy = false;
+  let eventBusy = false;
 
   // ---------- formatting (Romanian: decimal comma, tabular figures in CSS) ----------
   const nf = (d) => new Intl.NumberFormat('ro-RO', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -258,6 +259,8 @@
     for (const b of document.querySelectorAll('button[data-net]')) b.disabled = off || convertBusy || b.dataset.off === '1';
     // Translation controls (the season action, the sheets) carry data-subs.
     for (const b of document.querySelectorAll('button[data-subs]')) b.disabled = off || subsBusy || b.dataset.off === '1';
+    // FileList event controls (the Acasă card, its sheets) carry data-ev.
+    for (const b of document.querySelectorAll('button[data-ev]')) b.disabled = off || eventBusy || b.dataset.evOff === '1';
   }
   function setOffline(on) {
     if (offline === on) return;
@@ -496,7 +499,8 @@
     renderDownload(s.downloads);
     renderLibrary(s.library, svc);
     renderNext(s.waiting, s.downloads);
-    renderSeed(s.torrents);
+    renderSeed(s.torrents, s.ratio_boost);
+    renderEvent(s.ratio_boost, s.torrents);
     renderDisk(s.pc || {});
     renderServices(svc);
     renderNotify(s.notifications);
@@ -674,21 +678,192 @@
       h('div', 'li-head', name, h('span', 'data', value)),
       bar(pct, ''));
   }
-  function renderSeed(list) {
+  function renderSeed(list, rb) {
     const box = $('seed');
     if (list == null) return fill(box, card(down('qBittorrent'), true));
     const ratio = list.filter((t) => t.ratio_boost);
     const hr = list.filter((t) => !t.ratio_boost);
     const main = hr.length ? h('div', 'group', ...hr.map(seedRow)) : card('Niciun torrent FileList la seed.');
-    if (!ratio.length) return fill(box, main);
+    const ev = liveEvent(rb);
+    if (!ratio.length && !ev) return fill(box, main);
     const title = h('span', 'body-strong', 'Pentru rație');
     title.setAttribute('role', 'heading');
     title.setAttribute('aria-level', '3');
-    const hours = ratio[0].ratio_seed_hours || 48;
+    const hours = (ratio[0] && ratio[0].ratio_seed_hours) || 48;
+    const line = ev ? h('p', 'meta accent', `Eveniment FileList: ${eventFlags(ev)}, încă ${leftText(ev.until - nowSec())}`
+      + ` · până la ${torrentsText(ev.max_active)}`) : null;
     fill(box, main,
       h('div', 'sec-head', title, h('span', 'meta muted', `freeleech, ${n0.format(hours)}${NBSP}h`)),
-      h('div', 'group', ...ratio.map(ratioRow)));
+      ratio.length ? h('div', 'group', ...ratio.map(ratioRow)) : null,
+      line);
   }
+
+  // ---------- Acasă: Eveniment FileList (the ratio boost's event mode) ----------
+  // FileList's global freeleech / double upload does not show in Prowlarr's flags, so the user
+  // switches it on here; the server keeps it and ends it by itself (POST /api/ratio/event).
+  const evDraft = { freeleech: true, double_upload: true, days: 2 };
+  const EVENT_DAYS = [[1, '1 zi'], [2, '2 zile'], [3, '3 zile'], [7, '7 zile']];
+  const torrentsText = (n) => (n === 1 ? '1 torent' : n % 100 >= 20 || (n && n % 100 === 0) ? `${n} de torente` : `${n} torente`);
+  // The running event of a status' `ratio_boost` (null when off, ended, or the job is disabled).
+  const liveEvent = (rb) => (rb && rb.enabled && rb.event && rb.event.until > nowSec() ? rb.event : null);
+  function eventFlags(e) {
+    if (e.freeleech && e.double_upload) return 'freeleech + double upload';
+    return e.freeleech ? 'freeleech' : 'double upload';
+  }
+  // "1 z 23 h", "5 h 10 min", "12 min".
+  function leftText(sec) {
+    const m = Math.max(0, Math.floor(sec / 60));
+    const d = Math.floor(m / 1440), hh = Math.floor((m % 1440) / 60), mm = m % 60;
+    if (d) return `${d}${NBSP}z ${hh}${NBSP}h`;
+    if (hh) return `${hh}${NBSP}h ${mm}${NBSP}min`;
+    return `${Math.max(1, mm)}${NBSP}min`;
+  }
+  // "azi la 23:10", "mâine la 09:00", "joi la 14:30", "7 dec., 14:30".
+  function untilText(ts) {
+    const d = new Date(ts * 1000);
+    const now = new Date(nowSec() * 1000);
+    const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const diff = Math.round((day(d) - day(now)) / 86400000);
+    const at = hhmm(d);
+    if (diff === 0) return `azi la ${at}`;
+    if (diff === 1) return `mâine la ${at}`;
+    if (diff > 1 && diff < 7) return `${d.toLocaleDateString('ro-RO', { weekday: 'long' })} la ${at}`;
+    return `${d.toLocaleDateString('ro-RO', { day: 'numeric', month: 'short' })}, ${at}`;
+  }
+  // A control of the event (disabled while offline or while a request runs).
+  function evControl(tag, cls, onClick, key, ...children) {
+    const b = h(tag, cls, ...children);
+    b.type = 'button';
+    b.dataset.ev = '1';
+    if (key) b.dataset.key = key;
+    b.disabled = offline || eventBusy;
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function renderEvent(rb, torrents) {
+    const sec = $('sec-event');
+    sec.hidden = !(rb && rb.enabled);
+    if (sec.hidden) return;
+    const box = $('event');
+    const meta = $('event-meta');
+    const ev = liveEvent(rb);
+    const probe = rb.dry_run ? h('p', 'meta muted', 'Mod de probă: doar notez în jurnal ce aș lua.') : null;
+    if (!ev) {
+      meta.className = 'meta muted';
+      meta.textContent = 'oprit';
+      keepFocus(box, () => fill(box, h('div', 'card event-card',
+        h('p', 'meta muted', 'Ai văzut pe FileList bannerul de freeleech sau double upload global? Pornește modul '
+          + `eveniment și țin la seed până la ${torrentsText(rb.event_max_active || 7)} cât ține.`),
+        probe,
+        evControl('button', 'btn btn-primary', openEventSheet, 'event-start', 'Pornește evenimentul'))));
+      return;
+    }
+    meta.className = 'meta accent';
+    meta.textContent = 'activ';
+    const now = nowSec();
+    const total = ev.until - ev.started;
+    const done = ev.started > 0 && total > 0 ? (now - ev.started) / total * 100 : null;
+    const active = (torrents || []).filter((t) => t.ratio_boost).length;
+    const tags = h('div', 'event-tags',
+      ev.freeleech ? h('span', 'pill pill-live', 'Freeleech') : null,
+      ev.double_upload ? h('span', 'pill pill-live', 'Double upload') : null);
+    let progress = null;
+    if (done != null) {
+      const b = bar(done);
+      b.setAttribute('aria-label', 'Cât a trecut din eveniment');
+      progress = h('div', 'event-bar', b,
+        h('div', 'bar-line data', h('span', '', `a pornit ${untilText(ev.started)}`), h('span', '', `se termină ${untilText(ev.until)}`)));
+    }
+    keepFocus(box, () => fill(box, h('div', 'card event-card',
+      tags,
+      h('div', 'event-left',
+        h('span', 'title-card', `încă ${leftText(ev.until - now)}`),
+        done == null ? h('span', 'data muted', `până ${untilText(ev.until)}`) : null),
+      progress,
+      h('p', 'data muted', `Până la ${torrentsText(ev.max_active)} la seed, acum ${n0.format(active)}.`),
+      probe,
+      evControl('button', 'btn btn-plain btn-on-surface', openEventStop, 'event-stop', 'Oprește evenimentul'))));
+  }
+
+  function switchRow(label, key) {
+    const on = !!evDraft[key];
+    const b = evControl('button', 'switch-row body-strong', () => { evDraft[key] = !evDraft[key]; refreshInfo(); }, 'ev-' + key,
+      h('span', '', label), h('span', 'switch'));
+    b.setAttribute('role', 'switch');
+    b.setAttribute('aria-checked', String(on));
+    return b;
+  }
+  function openEventSheet() {
+    if (offline) return;
+    openInfo(() => {
+      const rb = last && last.ratio_boost;
+      if (!rb || !rb.enabled) return closeSheet();
+      const days = h('div', 'choices', ...EVENT_DAYS.map(([n, label]) => {
+        const c = evControl('button', 'choice', () => { evDraft.days = n; refreshInfo(); }, 'ev-days-' + n, label);
+        c.setAttribute('role', 'radio');
+        c.setAttribute('aria-checked', String(evDraft.days === n));
+        return c;
+      }));
+      days.setAttribute('role', 'radiogroup');
+      days.setAttribute('aria-labelledby', 'ev-days-label');
+      const label = h('p', 'body-strong', 'Cât ține');
+      label.id = 'ev-days-label';
+      const any = evDraft.freeleech || evDraft.double_upload;
+      const until = nowSec() + evDraft.days * 86400;
+      const base = `Până ${untilText(until)} țin la seed până la ${torrentsText(rb.event_max_active || 7)}`;
+      let summary = 'Alege freeleech, double upload sau amândouă.';
+      if (evDraft.freeleech) summary = `${base} și iau și torentele fără freeleech în Prowlarr.`;
+      else if (evDraft.double_upload) summary = `${base}, tot doar freeleech, cu scor dublu.`;
+      const go = evControl('button', 'btn btn-primary', startEvent, 'ev-go', 'Pornește');
+      if (!any) { go.disabled = true; go.dataset.evOff = '1'; }
+      fillInfo('Pornești modul eveniment?', 'Doar dacă FileList arată acum bannerul global.',
+        h('div', 'sheet-group', switchRow('Freeleech global', 'freeleech'), switchRow('Double upload global', 'double_upload')),
+        label, days,
+        h('p', 'meta ' + (any ? 'muted' : 'accent'), summary),
+        go);
+    });
+  }
+  function openEventStop() {
+    if (offline) return;
+    openInfo(() => {
+      const rb = last && last.ratio_boost;
+      if (!liveEvent(rb)) return closeSheet();
+      fillInfo('Oprești evenimentul?', null,
+        h('p', 'body', `Nu mai iau torente noi până rămân sub ${torrentsText(rb.max_active || 3)}. `
+          + 'Cele luate rămân la seed cât era stabilit.'),
+        evControl('button', 'btn btn-primary', stopEvent, 'ev-stop-go', 'Oprește evenimentul'));
+    });
+  }
+  async function eventAction(path, body, okText) {
+    if (eventBusy) return;
+    eventBusy = true;
+    applyDisabled();
+    try {
+      const r = await api(path, body);
+      closeSheet();
+      if (r.ratio_boost && last) {
+        last.ratio_boost = r.ratio_boost;
+        renderEvent(last.ratio_boost, last.torrents);
+        renderSeed(last.torrents, last.ratio_boost);
+      }
+      toast(r.demo ? 'Mod demo: nu se schimbă nimic.' : okText(r.ratio_boost));
+    } catch (e) {
+      if (e.message !== 'auth') toast(e.message, true);
+    } finally {
+      eventBusy = false;
+      applyDisabled();
+    }
+  }
+  function startEvent() {
+    eventAction('/api/ratio/event',
+      { hours: evDraft.days * 24, freeleech: evDraft.freeleech, double_upload: evDraft.double_upload },
+      (rb) => {
+        const ev = rb && rb.event;
+        return ev ? `Modul eveniment a pornit, până ${untilText(ev.until)}.` : 'Modul eveniment a pornit.';
+      });
+  }
+  const stopEvent = () => eventAction('/api/ratio/event/stop', {}, () => 'Modul eveniment s-a oprit.');
 
   // ---------- Conversie pentru TV: the batch status (GET /api/convert, cheap, every poll) ----------
   // It feeds the Acasă banner, the Seriale action bar, the episode pills and the open sheet.

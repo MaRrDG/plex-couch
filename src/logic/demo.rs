@@ -161,8 +161,8 @@ pub fn demo_torrents() -> Vec<Value> {
 }
 
 /// `demo_status(app_name, power, settings)`; `played` = seconds into the
-/// demo movie.
-pub fn demo_status(app_name: &str, power: Value, settings: Value, played: i64, now: f64) -> Value {
+/// demo movie; `ratio_boost` = the ratio boost view (with its fixed demo event).
+pub fn demo_status(app_name: &str, power: Value, settings: Value, played: i64, now: f64, ratio_boost: Value) -> Value {
     let torrents = demo_torrents();
     let warnings = hr_warnings(&torrents);
     json!({
@@ -196,6 +196,7 @@ pub fn demo_status(app_name: &str, power: Value, settings: Value, played: i64, n
         ],
         "torrents": torrents,
         "hr_warnings": warnings,
+        "ratio_boost": ratio_boost,
         "power": power,
         "settings": settings,
     })

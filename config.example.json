@@ -90,6 +90,7 @@
       "enabled": false,
       "dry_run": true,
       "max_active": 3,
+      "event_max_active": 7,
       "min_size_gb": 3,
       "max_size_gb": 30,
       "max_age_hours": 6,
