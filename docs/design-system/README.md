@@ -50,7 +50,8 @@ Plex Couch is a phone remote for a Windows PC that runs Plex. It is used in a da
 ## Motion and states
 
 - Motion answers a tap only: the sheet slides up (240 ms ease-out), a toggle slides, a tile darkens to `surface-2` while pressed. No entrance animations, no loading shimmer. Under `prefers-reduced-motion`, switch instantly.
-- While the PC is unreachable, show the cached screen with a "PC-ul nu răspunde" banner and disable every control.
+- While the PC is unreachable, show the last saved data of every screen under the banner "PC-ul e oprit sau nu ești acasă · date de la 23:10" with the `meta` line "Comenzile revin când PC-ul răspunde.", and disable every control. With nothing saved, the banner says "PC-ul nu răspunde. Verifică dacă e pornit."
+- A horizontal swipe changes tab (finger left: the next one, circular); the view follows the finger, then slides 220 ms ease-out (instant under reduced motion).
 - While a shutdown is pending, a `CountdownBanner` sits above the screen title on every tab until it is cancelled. While a shutdown is armed for the end of the movie, its "after the movie" variant sits there instead.
 
 ## Iconography

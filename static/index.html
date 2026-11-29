@@ -54,7 +54,10 @@
     <main class="screen" id="screen">
       <div class="banner banner-offline" id="offline" role="status" hidden>
         <i class="dot dot-danger" aria-hidden="true"></i>
-        <p class="body">PC-ul nu răspunde. Verifică dacă e pornit.</p>
+        <div class="banner-lines">
+          <p class="body" id="offline-text">PC-ul nu răspunde. Verifică dacă e pornit.</p>
+          <p class="meta muted" id="offline-hint" hidden>Comenzile revin când PC-ul răspunde.</p>
+        </div>
       </div>
 
       <section class="banner countdown-banner" id="countdown" role="status" aria-live="off" hidden>

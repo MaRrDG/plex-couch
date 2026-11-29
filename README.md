@@ -61,9 +61,16 @@ TV conversion) and **PC** (seeding, disk, services, notifications, shut down).
 - "Cinema" dark UI built from a small design system (`docs/design-system/`): one accent (Plex
   amber), real posters, self-hosted Figtree font, no external CDNs.
 - **Installable PWA over HTTPS** (Android Chrome): a local, name-constrained certificate
-  authority, a service worker that caches the app shell, and a clear "PC-ul nu răspunde"
-  state when the PC is off. Without certificates the app only serves an error page, unless
-  you start it with `--allow-http`.
+  authority, a service worker that caches the app shell and the posters already seen, and an
+  **offline view**: when the PC is off or the phone is away from home, the app opens on the
+  last data it saw (every tab, series and movie sheets included) under the banner "PC-ul e
+  oprit sau nu ești acasă · date de la 23:10" ("de ieri, 23:10", "din 28 nov., 23:10"),
+  with every command disabled; it retries on its own (5 s, backing off to 1 min, at once when
+  the app comes back to the front or the network returns) and the banner goes when the PC
+  answers. The saved data shows at once on start, so a far-away PC never means a blank
+  screen; with nothing saved yet it stays "PC-ul nu răspunde". Swipe left / right to change
+  tabs. Without certificates the app only serves an error page, unless you start it with
+  `--allow-http`.
 - **Tray icon** on the PC: a click opens the app in the browser, the right-click menu stops it
   (see [Tray icon](#tray-icon)).
 
@@ -576,10 +583,13 @@ writes its own log (`jobs.strip_dv.log`).
   sessions.
 - Every state-changing call is a POST that must carry the `X-Requested-With: plex-couch`
   header (CSRF guard). Strict Content-Security-Policy, no third-party resources.
-- The service worker caches the static app shell and, in a separate small cache (150 entries),
-  poster images; `/api/*` responses are never cached. The page keeps a copy of the last status in
-  the browser's local storage so the cached screen can be shown while the PC is off; it is
-  removed on logout.
+- The service worker caches the static app shell and, in a separate bounded cache (300
+  entries, least recently used out), poster images; it never caches `/api/*` (the server keeps
+  `Cache-Control: no-store`). The page itself keeps the last good answer of each screen on the
+  phone: the status in local storage, `/api/series`, `/api/series/<id>`, `/api/movies/<id>`,
+  `/api/convert` and `/api/subs` in the Cache API (never a POST, never the login). It is shown
+  only after the app shell loads, and it is removed on logout, on "logout everywhere" and when
+  the server answers 401.
 - Tracker URLs (which contain your passkey), API keys and tokens are never logged or returned
   by the API.
 - `config.local.json` contains the PIN hash, the cookie secret and the ntfy topic; it is

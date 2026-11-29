@@ -27,6 +27,7 @@
   let convertBusy = false;
   let subsBusy = false;
   let eventBusy = false;
+  let starting = false; // the saved data is shown while the first status request runs
 
   // ---------- formatting (Romanian: decimal comma, tabular figures in CSS) ----------
   const nf = (d) => new Intl.NumberFormat('ro-RO', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -204,8 +205,48 @@
   }
   function forgetLast() { try { localStorage.removeItem(STORE_KEY); } catch (e) { /* ignore */ } }
 
+  // ---------- the last data of every screen, for when the PC does not answer ----------
+  // The status lives in localStorage (above, read synchronously at start); the other GETs the tabs
+  // render live in the Cache API, per device. Never a POST, never the login. Cleared on logout,
+  // on "logout everywhere" and when the server says the session is gone (401).
+  const API_CACHE = 'plex-couch-api-v1';
+  const IMG_CACHE = 'plex-couch-img-v1'; // filled by the service worker
+  const CACHED_GET = /^\/api\/(series|series\/\d+|movies\/\d+|convert|subs)$/;
+  const hasCaches = () => typeof caches !== 'undefined';
+  async function cachePut(path, data) {
+    if (!CACHED_GET.test(path) || !hasCaches()) return;
+    try {
+      const c = await caches.open(API_CACHE);
+      await c.put(path, new Response(JSON.stringify(data),
+        { headers: { 'Content-Type': 'application/json', 'X-PC-At': String(Date.now()) } }));
+    } catch (e) { /* storage full or blocked: the app works without it */ }
+  }
+  // { data, at } (ms) of the last good answer for `path`, or null.
+  async function cacheGet(path) {
+    if (path === '/api/status') {
+      const s = loadLast();
+      return s ? { data: s, at: s._at || 0 } : null;
+    }
+    if (!CACHED_GET.test(path) || !hasCaches()) return null;
+    try {
+      const c = await caches.open(API_CACHE);
+      const r = await c.match(path);
+      if (!r) return null;
+      return { data: await r.json(), at: Number(r.headers.get('X-PC-At')) || 0 };
+    } catch (e) {
+      return null;
+    }
+  }
+  function forgetCache() {
+    forgetLast();
+    if (!hasCaches()) return;
+    caches.delete(API_CACHE).catch(() => {});
+    caches.delete(IMG_CACHE).catch(() => {});
+  }
+
   // ---------- network ----------
-  // err.offline = the PC did not answer (network error or timeout).
+  // err.offline = the PC did not answer (network error or timeout). A GET the tabs render then
+  // answers with its last good copy instead, marked `_cachedAt` (ms), and the app goes offline.
   async function api(path, body, timeoutMs) {
     const ctrl = new AbortController();
     const to = setTimeout(() => ctrl.abort(), timeoutMs || TIMEOUT_MS);
@@ -215,26 +256,30 @@
       opts.headers = Object.assign({ 'Content-Type': 'application/json' }, CSRF);
       opts.body = JSON.stringify(body);
     }
+    const unreachable = async () => {
+      const c = body === undefined ? await cacheGet(path) : null;
+      if (c && c.data && typeof c.data === 'object') {
+        setOffline(true, path === '/api/status' ? c.at : undefined);
+        return Object.assign(c.data, { _cachedAt: c.at || null });
+      }
+      const err = new Error(OFFLINE_TEXT);
+      err.offline = true;
+      throw err;
+    };
     let r;
     try {
       r = await fetch(path, opts);
     } catch (e) {
-      const err = new Error(OFFLINE_TEXT);
-      err.offline = true;
-      throw err;
-    } finally {
       clearTimeout(to);
+      return unreachable();
     }
     let data = null;
-    try { data = await r.json(); } catch (e) { data = null; }
-    if (r.status === 503 && !data) { // the service worker's answer while the PC is off
-      const err = new Error(OFFLINE_TEXT);
-      err.offline = true;
-      throw err;
-    }
+    try { data = await r.json(); } catch (e) { data = null; } finally { clearTimeout(to); }
+    // the service worker's answer while the PC is off, or the body cut by the timeout
+    if ((r.status === 503 && !data) || (r.ok && data == null && ctrl.signal.aborted)) return unreachable();
     setOffline(false);
     if (r.status === 401 && path !== '/api/login') {
-      forgetLast();
+      forgetCache();
       showLogin();
       throw new Error('auth');
     }
@@ -243,13 +288,14 @@
       err.data = data;
       throw err;
     }
+    if (body === undefined) cachePut(path, data);
     return data;
   }
 
   // ---------- enabled / disabled controls ----------
   const busy = new Set();
   function applyDisabled() {
-    const off = offline;
+    const off = offline || starting;
     for (const id of ['mon-off', 'mon-on', 'auto-off', 'logout', 'logout-all', 'countdown-cancel', 'after-movie-cancel',
       'notify-test']) $(id).disabled = off || busy.has(id);
     for (const id of ['tile-shutdown', 'btn-shutdown', 'btn-restart']) $(id).disabled = off || !!pendingPower;
@@ -262,12 +308,30 @@
     // FileList event controls (the Acasă card, its sheets) carry data-ev.
     for (const b of document.querySelectorAll('button[data-ev]')) b.disabled = off || eventBusy || b.dataset.evOff === '1';
   }
-  function setOffline(on) {
+  // "de la 23:10", "de ieri, 23:10", "din 28 nov., 23:10" (ms).
+  function dataAge(ms) {
+    const d = new Date(ms);
+    const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const diff = Math.round((day(new Date()) - day(d)) / 86400000);
+    if (diff <= 0) return `de la ${hhmm(d)}`;
+    if (diff === 1) return `de ieri, ${hhmm(d)}`;
+    return `din ${d.toLocaleDateString('ro-RO', { day: 'numeric', month: 'short' })}, ${hhmm(d)}`;
+  }
+  // Offline: the PC did not answer. With `at` (ms), the screens show the data saved then.
+  let offlineAt = null;
+  let offlineTries = 0;
+  function setOffline(on, at) {
+    if (on && at) offlineAt = at;
+    if (!on) { offlineAt = null; offlineTries = 0; }
+    $('offline-text').textContent = on && offlineAt
+      ? `PC-ul e oprit sau nu ești acasă · date ${dataAge(offlineAt)}` : OFFLINE_TEXT;
+    $('offline-hint').hidden = !(on && offlineAt);
     if (offline === on) return;
     offline = on;
     $('offline').hidden = !on;
     document.body.classList.toggle('is-offline', on);
     if (on) closeSheet(true);
+    else seriesAt = 0; // back online: the Seriale grid reloads at the next look
     applyDisabled();
     if (last) renderFooter(last);
   }
@@ -546,9 +610,13 @@
 
   // ---------- polling ----------
   function stopPolling() { clearTimeout(timer); timer = null; }
+  // Every 5 s; while the PC does not answer, a gentle backoff up to 1 min (coming back to the
+  // app or the network returning retries at once).
   function schedule() {
     stopPolling();
-    if (document.visibilityState === 'visible') timer = setTimeout(refresh, POLL_MS);
+    if (document.visibilityState !== 'visible') return;
+    const wait = offline ? Math.min(60000, POLL_MS * 2 ** Math.min(offlineTries, 4)) : POLL_MS;
+    timer = setTimeout(refresh, wait);
   }
   async function refresh() {
     stopPolling();
@@ -556,8 +624,16 @@
       const s = await api('/api/status');
       $('login').hidden = true;
       $('app').hidden = false;
-      render(s);
-      saveLast(s);
+      const cached = !!s._cachedAt || offline;
+      if (cached) {
+        offlineTries += 1;
+        s._at = s._cachedAt || s._at || null;
+        delete s._cachedAt;
+        render(s, true);
+      } else {
+        render(s);
+        saveLast(s);
+      }
       loadConvert();
       if (currentTab() === 'seriale') { if (detailId != null) loadDetail(); else loadSeries(); }
       const movieOpen = movieInfo && !$('info-sheet').hidden;
@@ -568,15 +644,13 @@
         $('login').hidden = true;
         $('app').hidden = false;
         setOffline(true);
-        if (!last) {
-          const cached = loadLast();
-          if (cached) render(cached, true);
-          else renderEmpty();
-        }
+        offlineTries += 1;
+        if (!last) renderEmpty(); // nothing saved on this device yet
       } else if (last) {
         $('updated').textContent = e.message;
       }
     }
+    if (starting) { starting = false; applyDisabled(); }
     schedule();
   }
   document.addEventListener('visibilitychange', () => {
@@ -979,7 +1053,8 @@
       const before = job;
       job = c.job || null;
       convertInfo = c;
-      const ended = before && before.running && !(job && job.running);
+      // A saved copy (PC unreachable) never announces an end.
+      const ended = before && before.running && !(job && job.running) && !('_cachedAt' in c);
       const itemsGrew = job && before && (job.items || []).length > (before.items || []).length;
       if (ended && job && job.summary && !c.demo) toast(job.summary);
       if (ended || itemsGrew) { seriesAt = 0; if (detailId != null) loadDetail(true); }
@@ -1894,7 +1969,7 @@
   });
   $('logout').addEventListener('click', async () => {
     try { await api('/api/logout', {}); } catch (e) { /* ignore */ }
-    forgetLast();
+    forgetCache();
     last = null;
     showLogin();
   });
@@ -1903,7 +1978,7 @@
     applyDisabled();
     try {
       await api('/api/logout-all', {});
-      forgetLast();
+      forgetCache();
       last = null;
       showLogin();
       toast('Ai ieșit de pe toate dispozitivele.');
@@ -1926,5 +2001,15 @@
   drawDots();
   route();
   if (location.hash === '#login') showLogin(); // for screenshots of the login screen
-  else refresh();
+  else {
+    // The last data at once (no blank screen while a far-away PC times out); the status
+    // request then replaces it, or marks it offline, or asks for the PIN (401).
+    const saved = loadLast();
+    if (saved) {
+      starting = true;
+      $('app').hidden = false;
+      render(saved, true);
+    }
+    refresh();
+  }
 })();
