@@ -545,7 +545,9 @@
     const dx = t.clientX - swipe.x, dy = t.clientY - swipe.y;
     if (!swipe.axis) {
       if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
-      swipe.axis = Math.abs(dx) > 1.5 * Math.abs(dy) ? 'x' : 'y'; // locked for this touch
+      // Locked for this touch. A thumb swipe is an arc, so "more sideways than up/down" is enough;
+      // the browser only pans vertically on .screen (touch-action), so the two never both move.
+      swipe.axis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
     }
     if (swipe.axis !== 'x') return;
     const dt = e.timeStamp - swipe.lt;
