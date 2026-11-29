@@ -32,7 +32,7 @@
 //! A Radarr movie is deleted when ALL hold: it has a movie file, under the movie's folder and
 //! not under the downloads root; that file is watched in Plex section 1 (`viewCount > 0`) and
 //! its `lastViewedAt` is at least `grace_hours` ago; its hard-link count is 1. Action:
-//! `DELETE /movie/<id>?deleteFiles=true&addImportListExclusion=true` (the exclusion keeps the
+//! `DELETE /movie/<id>?deleteFiles=true&addImportExclusion=true` (the exclusion keeps the
 //! Plex Watchlist import list from adding it again). If the movie folder is still there with
 //! only subtitle files of that movie, they and the folder are removed. Plex refreshes the
 //! folder above the movie's.
@@ -1037,7 +1037,7 @@ mod tests {
         std::fs::write(folder.join("Dune.ro.srt"), b"1").unwrap();
         let f = real(&w).await;
         assert_eq!(sequence(&f), ["DELETE /api/v3/movie/10", "POST /"]);
-        assert_eq!(f.mutations()[0].path, "/api/v3/movie/10?deleteFiles=true&addImportListExclusion=true");
+        assert_eq!(f.mutations()[0].path, "/api/v3/movie/10?deleteFiles=true&addImportExclusion=true");
         assert!(f.mutations()[1].body.contains("Am șters filmul Dune (1,0 GB), l-ai văzut"));
         assert!(!folder.exists(), "the leftover subtitle and the folder are gone");
         assert_eq!(f.find("GET", "/library/sections/1/refresh").len(), 1);
