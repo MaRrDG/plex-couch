@@ -65,6 +65,11 @@ a { color: inherit; }
      scrollers (season chips) are scroll containers of their own and still pan sideways. */
   touch-action: pan-y pinch-zoom;
   overflow-x: clip;
+  /* The swipe listeners are on this element: fill the viewport so a short tab still takes a
+     swipe on the empty area below its content. Border-box (the padding already reserves the
+     tab bar) and body has no margin, so this never makes a short tab scroll. */
+  min-height: 100vh;
+  min-height: 100dvh;
   padding: calc(var(--safe-top) + var(--space-4)) calc(var(--safe-right) + var(--space-4))
            calc(var(--tabbar-h) + var(--safe-bottom) + var(--space-6)) calc(var(--safe-left) + var(--space-4));
   display: grid;
