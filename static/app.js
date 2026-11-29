@@ -428,6 +428,102 @@
     } else if (now.tab === 'seriale') loadSeries();
   });
 
+  // ---------- swipe between tabs ----------
+  // Finger left = next tab, right = previous (circular). The view follows the finger, then slides;
+  // the switch goes through the hash like a tab tap, so the phone's back button still works.
+  // Not inside a series (#seriale/<id>), a sheet, a horizontal scroller, a form control, the
+  // tab bar or the action bar, and not from the screen edges (the system back gesture).
+  const SWIPE_MIN = 60;       // px
+  const SWIPE_FLICK = 0.45;   // px/ms, with at least SWIPE_FLICK_MIN px
+  const SWIPE_FLICK_MIN = 24;
+  const SWIPE_EDGE = 20;
+  const SWIPE_MS = 220;
+  let swipe = null;
+  function swipeBlocked(target) {
+    if (openEl || $('app').hidden || parseHash().id != null) return true;
+    for (let el = target; el && el !== document.body; el = el.parentElement) {
+      if (el.matches('input, textarea, select, [role="slider"], .sheet, .scrim, .tabbar, .actionbar')) return true;
+      if (el.scrollWidth > el.clientWidth + 1) {
+        const ox = getComputedStyle(el).overflowX;
+        if (ox === 'auto' || ox === 'scroll') return true;
+      }
+    }
+    return false;
+  }
+  const currentView = () => document.querySelector(`.view[data-view="${currentTab()}"]`);
+  function slideView(el, from, to, ms, done) {
+    el.style.transition = 'none';
+    el.style.transform = `translateX(${from}px)`;
+    void el.offsetWidth;
+    el.style.transition = `transform ${ms}ms ease-out`;
+    el.style.transform = to ? `translateX(${to}px)` : '';
+    setTimeout(() => {
+      el.style.transition = '';
+      if (!to) el.style.transform = '';
+      if (done) done();
+    }, ms);
+  }
+  function goTab(dir) {
+    const i = TABS.indexOf(currentTab());
+    location.hash = '#' + TABS[(i + dir + TABS.length) % TABS.length];
+  }
+  $('screen').addEventListener('touchstart', (e) => {
+    swipe = null;
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (t.clientX < SWIPE_EDGE || t.clientX > window.innerWidth - SWIPE_EDGE) return;
+    if (swipeBlocked(e.target)) return;
+    swipe = { x: t.clientX, y: t.clientY, t: e.timeStamp, dx: 0, axis: null, view: currentView(), lx: t.clientX, lt: e.timeStamp, v: 0 };
+  }, { passive: true });
+  $('screen').addEventListener('touchmove', (e) => {
+    if (!swipe || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - swipe.x, dy = t.clientY - swipe.y;
+    if (!swipe.axis) {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      swipe.axis = Math.abs(dx) > 1.5 * Math.abs(dy) ? 'x' : 'y'; // locked for this touch
+    }
+    if (swipe.axis !== 'x') return;
+    const dt = e.timeStamp - swipe.lt;
+    if (dt > 0) swipe.v = (t.clientX - swipe.lx) / dt;
+    swipe.lx = t.clientX;
+    swipe.lt = e.timeStamp;
+    swipe.dx = dx;
+    if (swipe.view && !reducedMotion.matches) {
+      swipe.view.style.transition = 'none';
+      swipe.view.style.transform = `translateX(${dx * 0.9}px)`;
+    }
+  }, { passive: true });
+  function endSwipe(cancelled) {
+    const s = swipe;
+    swipe = null;
+    if (!s || s.axis !== 'x') return;
+    const dx = s.dx;
+    const go = !cancelled && (Math.abs(dx) > SWIPE_MIN || (Math.abs(dx) > SWIPE_FLICK_MIN && Math.abs(s.v) > SWIPE_FLICK
+      && Math.sign(s.v) === Math.sign(dx)));
+    const el = s.view;
+    if (reducedMotion.matches || !el) {
+      if (el) el.style.transform = '';
+      if (go) goTab(dx < 0 ? 1 : -1);
+      return;
+    }
+    const from = dx * 0.9;
+    if (!go) return slideView(el, from, 0, SWIPE_MS);
+    const w = window.innerWidth;
+    const dir = dx < 0 ? 1 : -1;
+    slideView(el, from, -dir * w, Math.round(SWIPE_MS * 0.6), () => {
+      // The new view slides in once the route has shown it (after the hashchange handler above).
+      window.addEventListener('hashchange', () => {
+        el.style.transform = '';
+        const next = currentView();
+        if (next) slideView(next, dir * w * 0.35, 0, SWIPE_MS);
+      }, { once: true });
+      goTab(dir);
+    });
+  }
+  $('screen').addEventListener('touchend', () => endSwipe(false), { passive: true });
+  $('screen').addEventListener('touchcancel', () => endSwipe(true), { passive: true });
+
   // SegmentedControl: Bibliotecă / Urmează
   function setSegment(which, focus) {
     segment = which;
