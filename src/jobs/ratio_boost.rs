@@ -35,11 +35,25 @@
 //! and is never logged. Dry-run (`jobs.ratio_boost.dry_run`, default true, or the global
 //! `app.dry_run`): only GETs; what would be added or deleted is logged once.
 //!
+//! ## Event mode
+//! FileList sometimes runs a site-wide event ("GLOBAL FREELEECH IS ACTIVE", "GLOBAL DOUBLE
+//! UPLOAD IS ACTIVE") that Prowlarr's per-release flags do not show. The user switches it on
+//! from the phone (`POST /api/ratio/event` `{hours, freeleech, double_upload}`, 1-168 h; `POST
+//! /api/ratio/event/stop` ends it early); it is kept in `state.local.json` as
+//! `ratio_boost.event` `{started, until, freeleech, double_upload}` (unix seconds), so it
+//! survives a restart, and it simply stops counting at `until` (the next run clears it). While
+//! it runs: up to `event_max_active` (7, never fewer than `max_active`) torrents, a global
+//! freeleech accepts releases without the `freeleech` flag, and a global double upload doubles
+//! every score (a double upload alone keeps the freeleech requirement). When it ends nothing
+//! is deleted early: the extra torrents seed out their `seed_hours`, and nothing new is taken
+//! until fewer than `max_active` remain. Switching it on wakes the job at once.
+//!
 //! Config (`jobs.ratio_boost`, all optional): `enabled` (false), `dry_run` (true),
-//! `max_active` (3), `min_size_gb` (3), `max_size_gb` (30), `max_age_hours` (6),
-//! `min_leechers` (5), `min_score` (0.25), `seed_hours` (48), `stall_hours` (24),
-//! `min_free_gb` (100), `category` ("ratio"), `save_path` (`<downloads root>\<category>`, the
-//! root being `jobs.seed_keeper.downloads_root`), `indexer_id` (auto). Sizes are GiB.
+//! `max_active` (3), `event_max_active` (7), `min_size_gb` (3), `max_size_gb` (30),
+//! `max_age_hours` (6), `min_leechers` (5), `min_score` (0.25), `seed_hours` (48),
+//! `stall_hours` (24), `min_free_gb` (100), `category` ("ratio"), `save_path` (`<downloads
+//! root>\<category>`, the root being `jobs.seed_keeper.downloads_root`), `indexer_id` (auto).
+//! Sizes are GiB.
 
 use crate::app::AppState;
 use crate::jobs::common::{free_bytes, job_bool, job_cfg, job_str, parse_iso_utc, unix_now, Quiet};
@@ -49,7 +63,7 @@ use crate::log_info;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -72,7 +86,12 @@ pub struct Settings {
     pub enabled: bool,
     /// The job's own `dry_run` or the global one.
     pub dry_run: bool,
+    /// The torrents seeding at once (during an event, see [`effective`]).
     pub max_active: usize,
+    pub event_max_active: usize,
+    /// Every release counts as freeleech / double upload (a FileList event, see [`effective`]).
+    pub assume_freeleech: bool,
+    pub assume_double_upload: bool,
     pub min_size: i64,
     pub max_size: i64,
     pub max_age_hours: f64,
@@ -92,6 +111,9 @@ impl Default for Settings {
             enabled: false,
             dry_run: true,
             max_active: 3,
+            event_max_active: 7,
+            assume_freeleech: false,
+            assume_double_upload: false,
             min_size: gib(3.0),
             max_size: gib(30.0),
             max_age_hours: 6.0,
@@ -125,6 +147,9 @@ pub fn settings(app: &AppState) -> Settings {
         enabled: job_bool(app, JOB, "enabled", d.enabled),
         dry_run: job_bool(app, JOB, "dry_run", d.dry_run) || app.dry_run,
         max_active: num(app, "max_active", d.max_active as f64) as usize,
+        event_max_active: num(app, "event_max_active", d.event_max_active as f64) as usize,
+        assume_freeleech: false,
+        assume_double_upload: false,
         min_size: gib(num(app, "min_size_gb", 3.0)),
         max_size: gib(num(app, "max_size_gb", 30.0)),
         max_age_hours: num(app, "max_age_hours", d.max_age_hours),
@@ -137,6 +162,169 @@ pub fn settings(app: &AppState) -> Settings {
         category,
         indexer_id: job_cfg(app, JOB, "indexer_id").and_then(|v| v.as_i64()).filter(|n| *n > 0),
     }
+}
+
+// -- event mode ---------------------------------------------------------------------------
+
+/// The longest event that can be set (hours).
+pub const EVENT_MAX_HOURS: f64 = 168.0;
+
+/// A FileList site-wide event, set from the phone, kept in `state.local.json` as
+/// `ratio_boost.event` (unix seconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Event {
+    pub started: i64,
+    pub until: i64,
+    pub freeleech: bool,
+    pub double_upload: bool,
+}
+
+impl Event {
+    /// Still running at `now` (and about something).
+    pub fn active(&self, now: i64) -> bool {
+        now < self.until && (self.freeleech || self.double_upload)
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({"started": self.started, "until": self.until, "freeleech": self.freeleech, "double_upload": self.double_upload})
+    }
+
+    /// `{started, until, freeleech, double_upload}`; `until` is required.
+    pub fn from_json(v: &Value) -> Option<Event> {
+        let until = v.get("until").and_then(Value::as_i64)?;
+        let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+        Some(Event { started: v.get("started").and_then(Value::as_i64).unwrap_or(0), until, freeleech: flag("freeleech"), double_upload: flag("double_upload") })
+    }
+}
+
+/// `ratio_boost.event` from the state (running or not).
+pub fn event_of(v: Option<&Value>) -> Option<Event> {
+    v.and_then(|s| s.get("event")).and_then(Event::from_json)
+}
+
+/// The settings in force at `now`: during an active event, `event_max_active` torrents (never
+/// fewer than `max_active`) and the event's freeleech / double upload for every release
+/// (pure). An ended or missing event changes nothing.
+pub fn effective(mut cfg: Settings, ev: Option<&Event>, now: i64) -> Settings {
+    if let Some(e) = ev.filter(|e| e.active(now)) {
+        cfg.max_active = cfg.max_active.max(cfg.event_max_active);
+        cfg.assume_freeleech = e.freeleech;
+        cfg.assume_double_upload = e.double_upload;
+    }
+    cfg
+}
+
+/// The job and the routes edit the `ratio_boost` state object under this lock, so a grab
+/// never drops an event set at the same time (and the other way round).
+static STATE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Load, change and save the `ratio_boost` state object (the other keys stay). An unreadable
+/// state file is left alone: Err with its error type.
+fn edit_state(app: &AppState, f: impl FnOnce(&mut Map<String, Value>)) -> Result<(), &'static str> {
+    let _g = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let all = app.state_file.try_load()?;
+    let mut obj = all.get(STATE_KEY).and_then(Value::as_object).cloned().unwrap_or_default();
+    f(&mut obj);
+    let mut m = Map::new();
+    m.insert(STATE_KEY.into(), Value::Object(obj));
+    app.state_file.update(m);
+    Ok(())
+}
+
+/// Wakes the job's loop (an event was switched on).
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The running event at `now`, if any (an unreadable state file means none).
+pub fn current_event(app: &AppState, now: i64) -> Option<Event> {
+    event_of(app.state_file.load().get(STATE_KEY)).filter(|e| e.active(now))
+}
+
+/// `/api/status` `ratio_boost` and the answer of the event routes: `{enabled, dry_run,
+/// max_active, event_max_active, event: null | {started, until, freeleech, double_upload,
+/// max_active}}` (`event.max_active` = the limit while it runs).
+pub fn api_view(app: &AppState, now: i64) -> Value {
+    let cfg = settings(app);
+    let ev = if app.demo { Some(demo_event(now)) } else { current_event(app, now) };
+    view(&cfg, ev.as_ref(), app.demo || cfg.enabled, now)
+}
+
+fn view(cfg: &Settings, ev: Option<&Event>, enabled: bool, now: i64) -> Value {
+    let event = ev.filter(|e| e.active(now)).map(|e| {
+        let mut j = e.to_json();
+        j["max_active"] = json!(cfg.max_active.max(cfg.event_max_active));
+        j
+    });
+    json!({"enabled": enabled, "dry_run": cfg.dry_run, "max_active": cfg.max_active,
+           "event_max_active": cfg.event_max_active.max(cfg.max_active), "event": event})
+}
+
+/// The fixed demo event: both flags, 26 h in, 22 h left.
+pub fn demo_event(now: i64) -> Event {
+    Event { started: now - 26 * 3600, until: now + 22 * 3600, freeleech: true, double_upload: true }
+}
+
+/// A valid `POST /api/ratio/event` body: `hours` 1-168, `freeleech` / `double_upload` JSON
+/// booleans (missing = false), at least one of them true. Err is the Romanian message.
+pub fn parse_event(body: &Map<String, Value>, now: i64) -> Result<Event, &'static str> {
+    let flag = |k: &str| match body.get(k) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err("Cerere invalidă."),
+    };
+    let (freeleech, double_upload) = (flag("freeleech")?, flag("double_upload")?);
+    let hours = body.get("hours").and_then(Value::as_f64).ok_or("Cerere invalidă.")?;
+    if !hours.is_finite() || !(1.0..=EVENT_MAX_HOURS).contains(&hours) {
+        return Err("Durata trebuie să fie între 1 oră și 7 zile.");
+    }
+    if !freeleech && !double_upload {
+        return Err("Alege freeleech, double upload sau amândouă.");
+    }
+    Ok(Event { started: now, until: now + (hours * 3600.0).round() as i64, freeleech, double_upload })
+}
+
+/// `POST /api/ratio/event`: validate, save, wake the job. Demo: nothing is saved.
+pub fn api_event_start(app: &AppState, body: &Map<String, Value>, now: i64) -> (u16, Value) {
+    let ev = match parse_event(body, now) {
+        Ok(e) => e,
+        Err(msg) => return (400, json!({"error": msg})),
+    };
+    if app.demo {
+        return (200, json!({"ok": true, "demo": true, "ratio_boost": api_view(app, now)}));
+    }
+    if !settings(app).enabled {
+        return (409, json!({"error": "Rația automată e oprită (jobs.ratio_boost.enabled)."}));
+    }
+    if let Err(t) = edit_state(app, |o| {
+        o.insert("event".into(), ev.to_json());
+    }) {
+        crate::log_warning!("ratio boost: cannot save the event, the state file is unreadable ({t})");
+        return (500, json!({"error": "Nu pot salva evenimentul (state.local.json e stricat)."}));
+    }
+    log_info!(
+        "ratio boost: FileList event on for {:.0} h (freeleech {}, double upload {})",
+        (ev.until - ev.started) as f64 / 3600.0,
+        ev.freeleech,
+        ev.double_upload
+    );
+    WAKE.notify_one();
+    (200, json!({"ok": true, "ratio_boost": api_view(app, now)}))
+}
+
+/// `POST /api/ratio/event/stop`: forget the event (fine when there is none). Demo: nothing
+/// is saved.
+pub fn api_event_stop(app: &AppState, now: i64) -> (u16, Value) {
+    if app.demo {
+        return (200, json!({"ok": true, "demo": true, "ratio_boost": api_view(app, now)}));
+    }
+    let mut had = false;
+    if let Err(t) = edit_state(app, |o| had = o.remove("event").is_some()) {
+        crate::log_warning!("ratio boost: cannot clear the event, the state file is unreadable ({t})");
+        return (500, json!({"error": "Nu pot opri evenimentul (state.local.json e stricat)."}));
+    }
+    if had {
+        log_info!("ratio boost: FileList event stopped");
+    }
+    (200, json!({"ok": true, "ratio_boost": api_view(app, now)}))
 }
 
 // -- qBittorrent side ---------------------------------------------------------------------
@@ -211,7 +399,10 @@ pub struct Release {
     pub age_hours: f64,
     pub seeders: i64,
     pub leechers: i64,
+    /// Double upload: its own flag or a FileList event.
     pub double_upload: bool,
+    /// The event made the difference (no own freeleech flag, or double upload only from it).
+    pub by_event: bool,
     pub score: f64,
     pub download_url: String,
 }
@@ -267,10 +458,14 @@ pub fn evaluate(r: &Value, now: i64, cfg: &Settings) -> Result<Release, Reject> 
         return Err(Reject::NotTorrent);
     }
     let fl = flags(r);
-    if !fl.iter().any(|f| f == "freeleech") {
+    let flag_free = fl.iter().any(|f| f == "freeleech");
+    if !flag_free && !cfg.assume_freeleech {
         return Err(Reject::NotFreeleech);
     }
-    let double_upload = fl.iter().any(|f| f == "doubleupload");
+    let flag_double = fl.iter().any(|f| f == "doubleupload");
+    let double_upload = flag_double || cfg.assume_double_upload;
+    // Taken only thanks to the event (its flags would not have done it).
+    let by_event = !flag_free || (double_upload && !flag_double);
     let age_hours = r
         .get("ageHours")
         .and_then(Value::as_f64)
@@ -299,7 +494,7 @@ pub fn evaluate(r: &Value, now: i64, cfg: &Settings) -> Result<Release, Reject> 
     if score < cfg.min_score {
         return Err(Reject::LowScore);
     }
-    Ok(Release { guid, title, size, age_hours, seeders, leechers, double_upload, score, download_url })
+    Ok(Release { guid, title, size, age_hours, seeders, leechers, double_upload, by_event, score, download_url })
 }
 
 /// A title in matching form: lower case, letters and digits only (`Show.S01E07` and
@@ -393,16 +588,24 @@ impl Booster {
     }
 }
 
+/// Sleep `d`, or less when an event is switched on. True if the app is stopping.
+async fn wait(stop: &mut Stop, d: Duration) -> bool {
+    tokio::select! {
+        s = stop.sleep(d) => s,
+        _ = WAKE.notified() => stop.is_stopped(),
+    }
+}
+
 /// Start the loop.
 pub fn spawn(app: Arc<AppState>, mut stop: Stop) {
     tokio::spawn(async move {
-        if stop.sleep(FIRST_RUN).await {
+        if wait(&mut stop, FIRST_RUN).await {
             return;
         }
         let mut b = Booster::new(&app);
         loop {
             tick(&app, &mut b, unix_now() as i64).await;
-            if stop.sleep(INTERVAL).await {
+            if wait(&mut stop, INTERVAL).await {
                 return;
             }
         }
@@ -411,9 +614,35 @@ pub fn spawn(app: Arc<AppState>, mut stop: Stop) {
 
 /// One run at `now` (unix seconds).
 pub async fn tick(app: &AppState, b: &mut Booster, now: i64) {
-    let cfg = settings(app);
-    if !cfg.enabled {
+    let base = settings(app);
+    if !base.enabled {
         return;
+    }
+    // The FileList event, if one is set: an ended one is cleared (once) and changes nothing.
+    let ev = app.state_file.try_load().ok().and_then(|m| event_of(m.get(STATE_KEY)));
+    if let Some(e) = ev.filter(|e| !e.active(now)) {
+        if edit_state(app, |o| {
+            o.remove("event");
+        })
+        .is_ok()
+        {
+            log_info!("ratio boost: the FileList event ended (freeleech {}, double upload {})", e.freeleech, e.double_upload);
+        }
+    }
+    let cfg = effective(base, ev.as_ref(), now);
+    match ev.filter(|e| e.active(now)) {
+        Some(e) => b.quiet.info(
+            "event",
+            format!(
+                "ratio boost: FileList event until {} (freeleech {}, double upload {}): up to {} torrents",
+                e.until, e.freeleech, e.double_upload, cfg.max_active
+            ),
+        ),
+        None => {
+            if b.quiet.clear("event") {
+                log_info!("ratio boost: no FileList event any more, back to {} torrents", cfg.max_active);
+            }
+        }
     }
     if cfg.category.is_empty() || RESERVED.contains(&cfg.category.to_ascii_lowercase().as_str()) {
         b.quiet.warn("category", format!("ratio boost: category '{}' is not allowed (Radarr/Sonarr own it), nothing done", cfg.category));
@@ -538,13 +767,14 @@ async fn grab(app: &AppState, b: &mut Booster, cfg: &Settings, torrents: &[Value
     };
     b.quiet.clear("space");
     let what = format!(
-        "'{}' ({} GB, {} leechers / {} seeders, score {:.2}{}, {:.1} h old)",
+        "'{}' ({} GB, {} leechers / {} seeders, score {:.2}{}{}, {:.1} h old)",
         r.title,
         gb(r.size),
         r.leechers,
         r.seeders,
         r.score,
         if r.double_upload { ", double upload" } else { "" },
+        if r.by_event { ", FileList event" } else { "" },
         r.age_hours
     );
     if cfg.dry_run {
@@ -577,16 +807,20 @@ async fn grab(app: &AppState, b: &mut Booster, cfg: &Settings, torrents: &[Value
     b.quiet.clear("add");
     grabbed.insert(r.guid.clone(), now);
     grabbed.retain(|_, t| now - *t < GRABBED_KEEP_SECS);
-    let mut m = Map::new();
-    m.insert(STATE_KEY.into(), json!({"grabbed": grabbed}));
-    app.state_file.update(m);
+    if let Err(t) = edit_state(app, |o| {
+        o.insert("grabbed".into(), json!(grabbed));
+    }) {
+        b.quiet.warn("state", format!("ratio boost: the state file is unreadable ({t}), the grab of '{}' is not remembered", r.title));
+    }
     log_info!("ratio boost: added {what}");
     let msg = format!(
-        "Am luat la seed pentru rație: {} ({} GB, {} leecheri / {} seederi)",
+        "Am luat la seed pentru rație: {} ({} GB, {} leecheri / {} seederi{}{})",
         r.title,
         gb_ro(r.size),
         r.leechers,
-        r.seeders
+        r.seeders,
+        if r.double_upload { ", double upload" } else { "" },
+        if r.by_event { ", eveniment FileList" } else { "" }
     );
     app.notifier.send("Rație", &msg, Some(vec!["arrow_up".into()]), None, crate::services::ntfy::TIMEOUT).await;
 }
@@ -737,6 +971,141 @@ mod tests {
         assert_eq!((s.category.as_str(), s.save_path.as_str()), ("boost", "E:\\Dl\\boost"));
         assert_eq!(s.min_size, GB * 3 / 2);
         assert_eq!((gb(GB * 3 / 2), gb_ro(GB * 3 / 2)), ("1.5".to_string(), "1,5".to_string()));
+        assert_eq!(s.event_max_active, 7);
+        let (a, _d) = app("http://127.0.0.1:9", false, json!({"jobs": {"ratio_boost": {"event_max_active": 10}}}));
+        assert_eq!(settings(&a).event_max_active, 10);
+    }
+
+    // -- event mode ---------------------------------------------------------------------------
+
+    fn ev(freeleech: bool, double_upload: bool) -> Event {
+        Event { started: NOW - HOUR, until: NOW + 47 * HOUR, freeleech, double_upload }
+    }
+
+    #[test]
+    fn no_event_changes_nothing() {
+        let c = cfg();
+        assert_eq!(effective(c.clone(), None, NOW), c);
+        let plain = with(rel("a", "A"), "indexerFlags", json!([]));
+        let free = rel("b", "B");
+        assert_eq!(evaluate(&plain, NOW, &effective(c.clone(), None, NOW)).map(|_| ()), Err(Reject::NotFreeleech));
+        let r = evaluate(&free, NOW, &effective(c.clone(), None, NOW)).unwrap();
+        assert!(!r.double_upload && !r.by_event);
+        assert_eq!(r.score, 2.5);
+    }
+
+    #[test]
+    fn freeleech_event_takes_releases_without_the_flag() {
+        let c = effective(cfg(), Some(&ev(true, false)), NOW);
+        assert!(c.assume_freeleech && !c.assume_double_upload);
+        let plain = with(rel("a", "A"), "indexerFlags", json!(["internal"]));
+        let r = evaluate(&plain, NOW, &c).unwrap();
+        assert!(r.by_event && !r.double_upload);
+        assert_eq!(r.score, 2.5, "no double upload: the score stays");
+        // A release that already has the flag is not "by the event".
+        assert!(!evaluate(&rel("b", "B"), NOW, &c).unwrap().by_event);
+        // The other rules still apply.
+        assert_eq!(evaluate(&with(plain, "leechers", json!(4)), NOW, &c).map(|_| ()), Err(Reject::FewLeechers));
+    }
+
+    #[test]
+    fn double_upload_event_alone_keeps_the_freeleech_rule_and_doubles() {
+        let c = effective(cfg(), Some(&ev(false, true)), NOW);
+        assert!(!c.assume_freeleech && c.assume_double_upload);
+        let plain = with(rel("a", "A"), "indexerFlags", json!([]));
+        assert_eq!(evaluate(&plain, NOW, &c).map(|_| ()), Err(Reject::NotFreeleech));
+        let r = evaluate(&rel("b", "B"), NOW, &c).unwrap();
+        assert!(r.double_upload && r.by_event);
+        assert_eq!(r.score, 5.0);
+        // 5 / 31 = 0.16 is too low alone, doubled 0.32 passes.
+        let low = with(with(rel("c", "C"), "seeders", json!(30)), "leechers", json!(5));
+        assert!(evaluate(&low, NOW, &c).is_ok());
+        // Both: a release without flags is taken, its score doubled.
+        let both = effective(cfg(), Some(&ev(true, true)), NOW);
+        let r = evaluate(&plain, NOW, &both).unwrap();
+        assert!(r.double_upload && r.by_event && r.score == 5.0);
+    }
+
+    #[test]
+    fn event_max_active_while_it_runs_and_an_ended_event_is_ignored() {
+        let c = cfg();
+        assert_eq!(effective(c.clone(), Some(&ev(true, true)), NOW).max_active, 7);
+        assert_eq!(effective(c.clone(), Some(&ev(false, true)), NOW).max_active, 7);
+        let ended = Event { until: NOW, ..ev(true, true) };
+        assert!(!ended.active(NOW) && ended.active(NOW - 1));
+        assert_eq!(effective(c.clone(), Some(&ended), NOW), c);
+        let nothing = ev(false, false);
+        assert_eq!(effective(c.clone(), Some(&nothing), NOW), c, "an event about nothing changes nothing");
+        // Never fewer than max_active.
+        let big = Settings { max_active: 9, ..cfg() };
+        assert_eq!(effective(big, Some(&ev(true, false)), NOW).max_active, 9);
+        assert!(has_slot(6, effective(c.clone(), Some(&ev(true, true)), NOW).max_active));
+        assert!(!has_slot(7, effective(c, Some(&ev(true, true)), NOW).max_active));
+    }
+
+    #[test]
+    fn event_json_round_trip_and_parse() {
+        let e = ev(true, false);
+        assert_eq!(Event::from_json(&e.to_json()), Some(e));
+        assert_eq!(event_of(Some(&json!({"grabbed": {}, "event": e.to_json()}))), Some(e));
+        assert_eq!(event_of(Some(&json!({"grabbed": {}}))), None);
+        assert_eq!(event_of(Some(&json!({"event": {"freeleech": true}}))), None, "until is required");
+        let body = |v: Value| v.as_object().unwrap().clone();
+        let p = parse_event(&body(json!({"hours": 48, "freeleech": true, "double_upload": true})), NOW).unwrap();
+        assert_eq!(p, Event { started: NOW, until: NOW + 48 * HOUR, freeleech: true, double_upload: true });
+        assert_eq!(parse_event(&body(json!({"hours": 1.5, "double_upload": true})), NOW).unwrap().until, NOW + 5400);
+        assert!(parse_event(&body(json!({"hours": 168, "freeleech": true})), NOW).is_ok());
+        for bad in [json!({"hours": 0.5, "freeleech": true}), json!({"hours": 169, "freeleech": true})] {
+            assert_eq!(parse_event(&body(bad), NOW), Err("Durata trebuie să fie între 1 oră și 7 zile."));
+        }
+        assert_eq!(parse_event(&body(json!({"hours": 24, "freeleech": false})), NOW), Err("Alege freeleech, double upload sau amândouă."));
+        for bad in [json!({"freeleech": true}), json!({"hours": "24", "freeleech": true}), json!({"hours": 24, "freeleech": "yes"})] {
+            assert_eq!(parse_event(&body(bad), NOW), Err("Cerere invalidă."));
+        }
+    }
+
+    #[tokio::test]
+    async fn event_routes_save_keep_grabbed_and_clear() {
+        let (a, _d) = app("http://127.0.0.1:9", false, json!({"jobs": {"ratio_boost": {"enabled": true}}}));
+        let mut m = Map::new();
+        m.insert(STATE_KEY.into(), json!({"grabbed": {"FileList-1": NOW}}));
+        a.state_file.update(m);
+        let body = json!({"hours": 48, "freeleech": true, "double_upload": false}).as_object().unwrap().clone();
+        let (code, out) = api_event_start(&a, &body, NOW);
+        assert_eq!(code, 200, "{out}");
+        assert_eq!(out["ratio_boost"]["event"], json!({"started": NOW, "until": NOW + 48 * HOUR, "freeleech": true,
+                                                       "double_upload": false, "max_active": 7}));
+        assert_eq!((out["ratio_boost"]["enabled"].clone(), out["ratio_boost"]["max_active"].clone()), (json!(true), json!(3)));
+        let st = a.state_file.load();
+        assert_eq!(grabbed_of(st.get(STATE_KEY)).get("FileList-1"), Some(&NOW), "grabbed is kept");
+        assert_eq!(current_event(&a, NOW).map(|e| e.until), Some(NOW + 48 * HOUR));
+        assert_eq!(current_event(&a, NOW + 48 * HOUR), None, "ended");
+        assert_eq!(api_view(&a, NOW + 48 * HOUR)["event"], Value::Null);
+        let (code, out) = api_event_stop(&a, NOW);
+        assert_eq!((code, out["ratio_boost"]["event"].clone()), (200, Value::Null));
+        let st = a.state_file.load();
+        assert!(st[STATE_KEY].get("event").is_none() && grabbed_of(st.get(STATE_KEY)).len() == 1);
+        assert_eq!(api_event_stop(&a, NOW).0, 200, "stopping twice is fine");
+        let (code, out) = api_event_start(&a, &json!({"hours": 0}).as_object().unwrap().clone(), NOW);
+        assert_eq!((code, out["error"].clone()), (400, json!("Durata trebuie să fie între 1 oră și 7 zile.")));
+        // The job is off: refused, nothing saved.
+        let (off, _d2) = app("http://127.0.0.1:9", false, json!({}));
+        assert_eq!(api_event_start(&off, &body, NOW).0, 409);
+        assert!(off.state_file.load().get(STATE_KEY).is_none());
+        assert_eq!(api_view(&off, NOW)["enabled"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn event_routes_in_demo_save_nothing() {
+        use crate::logic::testutil as lt;
+        let a = lt::app_with(lt::config(json!({})), crate::app::AppOptions { demo: true, ..Default::default() });
+        let body = json!({"hours": 24, "freeleech": true}).as_object().unwrap().clone();
+        let (code, out) = api_event_start(&a, &body, NOW);
+        assert_eq!((code, out["demo"].clone()), (200, json!(true)));
+        assert_eq!(api_event_stop(&a, NOW).0, 200);
+        assert!(a.state_file.load().is_empty());
+        let v = api_view(&a, NOW);
+        assert_eq!((v["enabled"].clone(), v["event"]["until"].clone()), (json!(true), json!(NOW + 22 * HOUR)));
     }
 
     // -- the tick against a fake qBittorrent + Prowlarr + ntfy --------------------------------
@@ -890,6 +1259,61 @@ mod tests {
         w.torrents.lock().unwrap().pop();
         let (f, _a, _b) = run(&w).await;
         assert_eq!(f.find("POST", "/api/v2/torrents/add").len(), 1);
+    }
+
+    /// A tick with `state` as the `ratio_boost` state object.
+    async fn run_with_state(w: &Arc<World>, state: Value) -> (Fake, Arc<AppState>) {
+        let f = serve(w.clone()).await;
+        let (a, _d) = app(&f.base, false, json!({"jobs": {"ratio_boost": {"enabled": true, "dry_run": false}}}));
+        let mut m = Map::new();
+        m.insert(STATE_KEY.into(), state);
+        a.state_file.update(m);
+        let mut b = Booster::new(&a);
+        b.free = Box::new(|_p: &Path| Some(500 * GB as u64));
+        tick(&a, &mut b, NOW).await;
+        (f, a)
+    }
+
+    #[tokio::test]
+    async fn event_raises_the_limit_takes_unflagged_releases_and_keeps_the_event() {
+        crate::log::start_capture();
+        let three: Vec<Value> = (0..3).map(|i| qt(&format!("h{i}"), &format!("T{i}"), "ratio", 1.0, HOUR, NOW - 2 * HOUR)).collect();
+        let w = world(three, vec![with(rel("FileList-9", "Global.Free.S01E01"), "indexerFlags", json!([]))]);
+        let event = ev(true, true).to_json();
+        let (f, a) = run_with_state(&w, json!({"event": event.clone()})).await;
+        let add = f.find("POST", "/api/v2/torrents/add");
+        assert_eq!(add.len(), 1, "3 of 7: one more is added");
+        assert!(form(&add[0])["urls"].ends_with("file=Global.Free.S01E01"));
+        let note = f.find("POST", "/").into_iter().find(|r| r.path == "/").unwrap();
+        assert!(note.body.contains("(5,0 GB, 10 leecheri / 3 seederi, double upload, eveniment FileList)"), "{}", note.body);
+        let st = a.state_file.load();
+        assert_eq!(event_of(st.get(STATE_KEY)).map(|e| e.to_json()), Some(event), "the grab keeps the event");
+        assert_eq!(grabbed_of(st.get(STATE_KEY)).get("FileList-9"), Some(&NOW));
+        let logs = crate::log::captured();
+        assert!(logs.iter().any(|l| l.contains("ratio boost: FileList event until") && l.contains("up to 7 torrents")), "{logs:?}");
+        assert!(logs.iter().any(|l| l.contains("score 5.00, double upload, FileList event")), "{logs:?}");
+    }
+
+    #[tokio::test]
+    async fn an_ended_event_is_cleared_and_the_normal_rules_apply() {
+        let three: Vec<Value> = (0..3).map(|i| qt(&format!("h{i}"), &format!("T{i}"), "ratio", 1.0, HOUR, NOW - 2 * HOUR)).collect();
+        let w = world(three, vec![rel("FileList-1", "A")]);
+        let ended = Event { until: NOW, ..ev(true, true) };
+        let (f, a) = run_with_state(&w, json!({"grabbed": {"FileList-0": NOW - HOUR}, "event": ended.to_json()})).await;
+        assert!(f.find("POST", "/api/v2/torrents/add").is_empty(), "3 of 3 again: nothing added, nothing deleted early");
+        assert!(f.find("POST", "/api/v2/torrents/delete").is_empty());
+        let st = a.state_file.load();
+        assert!(st[STATE_KEY].get("event").is_none(), "cleared");
+        assert_eq!(grabbed_of(st.get(STATE_KEY)).len(), 1, "grabbed kept");
+        // More than max_active left over from an event: kept seeding, nothing new.
+        let five: Vec<Value> = (0..5).map(|i| qt(&format!("h{i}"), &format!("T{i}"), "ratio", 1.0, HOUR, NOW - 2 * HOUR)).collect();
+        let w = world(five, vec![rel("FileList-1", "A")]);
+        let (f, _a) = run_with_state(&w, json!({})).await;
+        assert!(f.mutations().is_empty(), "{:?}", f.mutations());
+        // A freeleech-less release without an event: not taken.
+        let w = world(vec![], vec![with(rel("FileList-2", "Plain"), "indexerFlags", json!([]))]);
+        let (f, _a) = run_with_state(&w, json!({})).await;
+        assert!(f.find("POST", "/api/v2/torrents/add").is_empty());
     }
 
     #[tokio::test]

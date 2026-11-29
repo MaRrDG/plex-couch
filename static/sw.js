@@ -1,11 +1,13 @@
 'use strict';
 // Plex Couch service worker: caches the app shell so the app opens even when the PC is off.
 // /api/* is never cached (always network); the page shows "PC-ul nu răspunde" when it fails.
-// Posters (/img/*) are cached first-come in their own small cache, so they show offline too.
+// Posters (/img/*) are cached in their own bounded cache (least recently used out), so they show
+// offline too. The page keeps its own copy of the last /api answers (app.js, Cache API).
 
-const VERSION = 'plex-couch-v9';
+const VERSION = 'plex-couch-v12';
 const IMG_CACHE = 'plex-couch-img-v1';
-const IMG_MAX = 150;
+const IMG_MAX = 300;
+const IMG_TIMEOUT_MS = 8000;
 const SHELL = [
   '/',
   '/app.js',
@@ -37,7 +39,7 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// Keep the poster cache small: drop the oldest entries beyond IMG_MAX.
+// Keep the poster cache small: drop the least recently used entries beyond IMG_MAX.
 async function trimImages(cache) {
   const keys = await cache.keys();
   for (let i = 0; i < keys.length - IMG_MAX; i++) await cache.delete(keys[i]);
@@ -47,12 +49,21 @@ function posterFromCacheFirst(event, url) {
   event.respondWith(
     caches.open(IMG_CACHE).then(async (cache) => {
       const cached = await cache.match(url.pathname);
-      if (cached) return cached;
+      if (cached) {
+        // Used again: to the end of the list, so it is the last to go.
+        const copy = cached.clone();
+        event.waitUntil(cache.delete(url.pathname).then(() => cache.put(url.pathname, copy)).catch(() => {}));
+        return cached;
+      }
       let res;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), IMG_TIMEOUT_MS);
       try {
-        res = await fetch(event.request);
+        res = await fetch(event.request, { signal: ctrl.signal });
       } catch (e) {
         return new Response('', { status: 504 });
+      } finally {
+        clearTimeout(timer);
       }
       // Only real images; a 401 or 404 must not stick.
       const type = res.headers.get('Content-Type') || '';

@@ -61,9 +61,16 @@ TV conversion) and **PC** (seeding, disk, services, notifications, shut down).
 - "Cinema" dark UI built from a small design system (`docs/design-system/`): one accent (Plex
   amber), real posters, self-hosted Figtree font, no external CDNs.
 - **Installable PWA over HTTPS** (Android Chrome): a local, name-constrained certificate
-  authority, a service worker that caches the app shell, and a clear "PC-ul nu răspunde"
-  state when the PC is off. Without certificates the app only serves an error page, unless
-  you start it with `--allow-http`.
+  authority, a service worker that caches the app shell and the posters already seen, and an
+  **offline view**: when the PC is off or the phone is away from home, the app opens on the
+  last data it saw (every tab, series and movie sheets included) under the banner "PC-ul e
+  oprit sau nu ești acasă · date de la 23:10" ("de ieri, 23:10", "din 28 nov., 23:10"),
+  with every command disabled; it retries on its own (5 s, backing off to 1 min, at once when
+  the app comes back to the front or the network returns) and the banner goes when the PC
+  answers. The saved data shows at once on start, so a far-away PC never means a blank
+  screen; with nothing saved yet it stays "PC-ul nu răspunde". Swipe left / right to change
+  tabs. Without certificates the app only serves an error page, unless you start it with
+  `--allow-http`.
 - **Tray icon** on the PC: a click opens the app in the browser, the right-click menu stops it
   (see [Tray icon](#tray-icon)).
 
@@ -166,6 +173,18 @@ still kept).
     check keeps the item; files under the downloads folder are never touched. Each deletion
     sends "Am șters sezonul N din <serial> (X,X GB), l-ai văzut" / "Am șters filmul <titlu>
     (X,X GB), l-ai văzut".
+- **Season guard** (every 30 seconds, first run 20 seconds after start; on by default, off with
+  `jobs.season_guard.enabled: false`): Sonarr's qBittorrent download client adds torrents
+  **stopped** (its "Initial State"), so a wrong-season grab (XEM scene numbering: Lupin's TVDB
+  S01E06-10 is scene S02) can be dropped before it ever announces to FileList. A stopped
+  `sonarr` torrent with 0 bytes downloaded is matched to Sonarr's queue (`downloadId`) and its
+  episodes: all monitored (and their seasons) means it is started; any unmonitored one means
+  its queue items are removed with a blocklist (`DELETE /api/v3/queue/bulk?removeFromClient=true&
+  blocklist=true&skipRedownload=true`) and ntfy says "Am oprit <serial> <release>: nu e sezonul
+  curent (doar S01 e monitorizat)". Not in the queue yet, no mapping or a failed call: it waits;
+  still unresolved after 15 minutes, it is started anyway (WARNING). With no stopped 0-byte
+  `sonarr` torrent, Sonarr is not even asked. A torrent that downloaded any byte, or of
+  another category, is never touched. Dry-run only logs.
 - **Ratio boost** (every 60 minutes, first run 6 minutes after start; **off and dry-run by
   default**: set `jobs.ratio_boost.enabled` to `true`, it then only logs "ratio boost (dry-run):
   would add ..." until `dry_run` is `false`): raises the FileList ratio by keeping up to
@@ -188,6 +207,19 @@ still kept).
     rație: <titlu> (X,X GB, L leecheri / S seederi)".
   - The PC tab lists them under the seed list as "Pentru rație" ("se descarcă, N%" / "ai urcat
     X,X GB · mai stă N h"), never in the hit & run list or warning.
+  - **Event mode**: FileList's site-wide "GLOBAL FREELEECH" / "GLOBAL DOUBLE UPLOAD" events do
+    not show in Prowlarr's per-release flags, so the owner switches the job into event mode
+    from Acasă ("Eveniment FileList" card, shown while the job is enabled: "Freeleech global" /
+    "Double upload global", 1, 2, 3 or 7 days). It is kept in `state.local.json`
+    (`ratio_boost.event`: `started`, `until`, `freeleech`, `double_upload`), survives restarts,
+    wakes the job at once and ends by itself at `until` (or with "Oprește evenimentul"). While
+    it runs, up to `event_max_active` (7) torrents seed; a global freeleech also takes releases
+    without the `freeleech` flag, a global double upload doubles every score (alone it keeps
+    the freeleech rule). When it ends nothing is deleted early: the extra torrents seed out
+    their `seed_hours` and nothing new is taken until fewer than `max_active` remain. API:
+    `POST /api/ratio/event` `{"hours": 1-168, "freeleech": bool, "double_upload": bool}`,
+    `POST /api/ratio/event/stop`; `/api/status` carries `ratio_boost` (`enabled`, `max_active`,
+    `event_max_active`, `event`).
   - Prowlarr's download link carries its API key: it is passed to qBittorrent only, never logged.
 
 - **Seriale tab**: every Sonarr series with files as a poster grid (Sonarr's media covers through
@@ -417,6 +449,7 @@ against the config file's folder; give the `jobs` paths in full. The app writes 
 | `jobs.library_cleanup.grace_hours` | Hours since the last watch before a season or movie may be deleted (default `24`). |
 | `jobs.ratio_boost.enabled` / `.dry_run` | Run the ratio boost at all (default `false`) / only log what it would add or delete (default `true`; the global dry-run also applies). |
 | `jobs.ratio_boost.max_active`, `.seed_hours`, `.stall_hours` | Torrents seeding at once (`3`), hours each seeds after completing (`48`), hours before an incomplete one is dropped (`24`). |
+| `jobs.ratio_boost.event_max_active` | Torrents seeding at once while a FileList event set from Acasă runs (`7`, never fewer than `max_active`). |
 | `jobs.ratio_boost.min_size_gb`, `.max_size_gb`, `.max_age_hours`, `.min_leechers`, `.min_score` | The release filter (`3`, `30`, `6`, `5`, `0.25`; score = leechers / (seeders + 1), doubled for double upload). |
 | `jobs.ratio_boost.min_free_gb` | GB that must stay free on the save path's drive after a download (`100`). |
 | `jobs.ratio_boost.category`, `.save_path`, `.indexer_id` | qBittorrent category (`ratio`; never `radarr`/`sonarr`), its folder (empty = `<downloads_root>\<category>`), the Prowlarr indexer id (empty = the one named FileList). |
@@ -562,10 +595,13 @@ writes its own log (`jobs.strip_dv.log`).
   sessions.
 - Every state-changing call is a POST that must carry the `X-Requested-With: plex-couch`
   header (CSRF guard). Strict Content-Security-Policy, no third-party resources.
-- The service worker caches the static app shell and, in a separate small cache (150 entries),
-  poster images; `/api/*` responses are never cached. The page keeps a copy of the last status in
-  the browser's local storage so the cached screen can be shown while the PC is off; it is
-  removed on logout.
+- The service worker caches the static app shell and, in a separate bounded cache (300
+  entries, least recently used out), poster images; it never caches `/api/*` (the server keeps
+  `Cache-Control: no-store`). The page itself keeps the last good answer of each screen on the
+  phone: the status in local storage, `/api/series`, `/api/series/<id>`, `/api/movies/<id>`,
+  `/api/convert` and `/api/subs` in the Cache API (never a POST, never the login). It is shown
+  only after the app shell loads, and it is removed on logout, on "logout everywhere" and when
+  the server answers 401.
 - Tracker URLs (which contain your passkey), API keys and tokens are never logged or returned
   by the API.
 - `config.local.json` contains the PIN hash, the cookie secret and the ntfy topic; it is

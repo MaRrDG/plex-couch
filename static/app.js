@@ -26,6 +26,8 @@
   let segment = 'lib';
   let convertBusy = false;
   let subsBusy = false;
+  let eventBusy = false;
+  let starting = false; // the saved data is shown while the first status request runs
 
   // ---------- formatting (Romanian: decimal comma, tabular figures in CSS) ----------
   const nf = (d) => new Intl.NumberFormat('ro-RO', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -203,8 +205,48 @@
   }
   function forgetLast() { try { localStorage.removeItem(STORE_KEY); } catch (e) { /* ignore */ } }
 
+  // ---------- the last data of every screen, for when the PC does not answer ----------
+  // The status lives in localStorage (above, read synchronously at start); the other GETs the tabs
+  // render live in the Cache API, per device. Never a POST, never the login. Cleared on logout,
+  // on "logout everywhere" and when the server says the session is gone (401).
+  const API_CACHE = 'plex-couch-api-v1';
+  const IMG_CACHE = 'plex-couch-img-v1'; // filled by the service worker
+  const CACHED_GET = /^\/api\/(series|series\/\d+|movies\/\d+|convert|subs)$/;
+  const hasCaches = () => typeof caches !== 'undefined';
+  async function cachePut(path, data) {
+    if (!CACHED_GET.test(path) || !hasCaches()) return;
+    try {
+      const c = await caches.open(API_CACHE);
+      await c.put(path, new Response(JSON.stringify(data),
+        { headers: { 'Content-Type': 'application/json', 'X-PC-At': String(Date.now()) } }));
+    } catch (e) { /* storage full or blocked: the app works without it */ }
+  }
+  // { data, at } (ms) of the last good answer for `path`, or null.
+  async function cacheGet(path) {
+    if (path === '/api/status') {
+      const s = loadLast();
+      return s ? { data: s, at: s._at || 0 } : null;
+    }
+    if (!CACHED_GET.test(path) || !hasCaches()) return null;
+    try {
+      const c = await caches.open(API_CACHE);
+      const r = await c.match(path);
+      if (!r) return null;
+      return { data: await r.json(), at: Number(r.headers.get('X-PC-At')) || 0 };
+    } catch (e) {
+      return null;
+    }
+  }
+  function forgetCache() {
+    forgetLast();
+    if (!hasCaches()) return;
+    caches.delete(API_CACHE).catch(() => {});
+    caches.delete(IMG_CACHE).catch(() => {});
+  }
+
   // ---------- network ----------
-  // err.offline = the PC did not answer (network error or timeout).
+  // err.offline = the PC did not answer (network error or timeout). A GET the tabs render then
+  // answers with its last good copy instead, marked `_cachedAt` (ms), and the app goes offline.
   async function api(path, body, timeoutMs) {
     const ctrl = new AbortController();
     const to = setTimeout(() => ctrl.abort(), timeoutMs || TIMEOUT_MS);
@@ -214,26 +256,30 @@
       opts.headers = Object.assign({ 'Content-Type': 'application/json' }, CSRF);
       opts.body = JSON.stringify(body);
     }
+    const unreachable = async () => {
+      const c = body === undefined ? await cacheGet(path) : null;
+      if (c && c.data && typeof c.data === 'object') {
+        setOffline(true, path === '/api/status' ? c.at : undefined);
+        return Object.assign(c.data, { _cachedAt: c.at || null });
+      }
+      const err = new Error(OFFLINE_TEXT);
+      err.offline = true;
+      throw err;
+    };
     let r;
     try {
       r = await fetch(path, opts);
     } catch (e) {
-      const err = new Error(OFFLINE_TEXT);
-      err.offline = true;
-      throw err;
-    } finally {
       clearTimeout(to);
+      return unreachable();
     }
     let data = null;
-    try { data = await r.json(); } catch (e) { data = null; }
-    if (r.status === 503 && !data) { // the service worker's answer while the PC is off
-      const err = new Error(OFFLINE_TEXT);
-      err.offline = true;
-      throw err;
-    }
+    try { data = await r.json(); } catch (e) { data = null; } finally { clearTimeout(to); }
+    // the service worker's answer while the PC is off, or the body cut by the timeout
+    if ((r.status === 503 && !data) || (r.ok && data == null && ctrl.signal.aborted)) return unreachable();
     setOffline(false);
     if (r.status === 401 && path !== '/api/login') {
-      forgetLast();
+      forgetCache();
       showLogin();
       throw new Error('auth');
     }
@@ -242,13 +288,14 @@
       err.data = data;
       throw err;
     }
+    if (body === undefined) cachePut(path, data);
     return data;
   }
 
   // ---------- enabled / disabled controls ----------
   const busy = new Set();
   function applyDisabled() {
-    const off = offline;
+    const off = offline || starting;
     for (const id of ['mon-off', 'mon-on', 'auto-off', 'logout', 'logout-all', 'countdown-cancel', 'after-movie-cancel',
       'notify-test']) $(id).disabled = off || busy.has(id);
     for (const id of ['tile-shutdown', 'btn-shutdown', 'btn-restart']) $(id).disabled = off || !!pendingPower;
@@ -258,13 +305,33 @@
     for (const b of document.querySelectorAll('button[data-net]')) b.disabled = off || convertBusy || b.dataset.off === '1';
     // Translation controls (the season action, the sheets) carry data-subs.
     for (const b of document.querySelectorAll('button[data-subs]')) b.disabled = off || subsBusy || b.dataset.off === '1';
+    // FileList event controls (the Acasă card, its sheets) carry data-ev.
+    for (const b of document.querySelectorAll('button[data-ev]')) b.disabled = off || eventBusy || b.dataset.evOff === '1';
   }
-  function setOffline(on) {
+  // "de la 23:10", "de ieri, 23:10", "din 28 nov., 23:10" (ms).
+  function dataAge(ms) {
+    const d = new Date(ms);
+    const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const diff = Math.round((day(new Date()) - day(d)) / 86400000);
+    if (diff <= 0) return `de la ${hhmm(d)}`;
+    if (diff === 1) return `de ieri, ${hhmm(d)}`;
+    return `din ${d.toLocaleDateString('ro-RO', { day: 'numeric', month: 'short' })}, ${hhmm(d)}`;
+  }
+  // Offline: the PC did not answer. With `at` (ms), the screens show the data saved then.
+  let offlineAt = null;
+  let offlineTries = 0;
+  function setOffline(on, at) {
+    if (on && at) offlineAt = at;
+    if (!on) { offlineAt = null; offlineTries = 0; }
+    $('offline-text').textContent = on && offlineAt
+      ? `PC-ul e oprit sau nu ești acasă · date ${dataAge(offlineAt)}` : OFFLINE_TEXT;
+    $('offline-hint').hidden = !(on && offlineAt);
     if (offline === on) return;
     offline = on;
     $('offline').hidden = !on;
     document.body.classList.toggle('is-offline', on);
     if (on) closeSheet(true);
+    else seriesAt = 0; // back online: the Seriale grid reloads at the next look
     applyDisabled();
     if (last) renderFooter(last);
   }
@@ -425,6 +492,102 @@
     } else if (now.tab === 'seriale') loadSeries();
   });
 
+  // ---------- swipe between tabs ----------
+  // Finger left = next tab, right = previous (circular). The view follows the finger, then slides;
+  // the switch goes through the hash like a tab tap, so the phone's back button still works.
+  // Not inside a series (#seriale/<id>), a sheet, a horizontal scroller, a form control, the
+  // tab bar or the action bar, and not from the screen edges (the system back gesture).
+  const SWIPE_MIN = 60;       // px
+  const SWIPE_FLICK = 0.45;   // px/ms, with at least SWIPE_FLICK_MIN px
+  const SWIPE_FLICK_MIN = 24;
+  const SWIPE_EDGE = 20;
+  const SWIPE_MS = 220;
+  let swipe = null;
+  function swipeBlocked(target) {
+    if (openEl || $('app').hidden || parseHash().id != null) return true;
+    for (let el = target; el && el !== document.body; el = el.parentElement) {
+      if (el.matches('input, textarea, select, [role="slider"], .sheet, .scrim, .tabbar, .actionbar')) return true;
+      if (el.scrollWidth > el.clientWidth + 1) {
+        const ox = getComputedStyle(el).overflowX;
+        if (ox === 'auto' || ox === 'scroll') return true;
+      }
+    }
+    return false;
+  }
+  const currentView = () => document.querySelector(`.view[data-view="${currentTab()}"]`);
+  function slideView(el, from, to, ms, done) {
+    el.style.transition = 'none';
+    el.style.transform = `translateX(${from}px)`;
+    void el.offsetWidth;
+    el.style.transition = `transform ${ms}ms ease-out`;
+    el.style.transform = to ? `translateX(${to}px)` : '';
+    setTimeout(() => {
+      el.style.transition = '';
+      if (!to) el.style.transform = '';
+      if (done) done();
+    }, ms);
+  }
+  function goTab(dir) {
+    const i = TABS.indexOf(currentTab());
+    location.hash = '#' + TABS[(i + dir + TABS.length) % TABS.length];
+  }
+  $('screen').addEventListener('touchstart', (e) => {
+    swipe = null;
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (t.clientX < SWIPE_EDGE || t.clientX > window.innerWidth - SWIPE_EDGE) return;
+    if (swipeBlocked(e.target)) return;
+    swipe = { x: t.clientX, y: t.clientY, t: e.timeStamp, dx: 0, axis: null, view: currentView(), lx: t.clientX, lt: e.timeStamp, v: 0 };
+  }, { passive: true });
+  $('screen').addEventListener('touchmove', (e) => {
+    if (!swipe || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - swipe.x, dy = t.clientY - swipe.y;
+    if (!swipe.axis) {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      swipe.axis = Math.abs(dx) > 1.5 * Math.abs(dy) ? 'x' : 'y'; // locked for this touch
+    }
+    if (swipe.axis !== 'x') return;
+    const dt = e.timeStamp - swipe.lt;
+    if (dt > 0) swipe.v = (t.clientX - swipe.lx) / dt;
+    swipe.lx = t.clientX;
+    swipe.lt = e.timeStamp;
+    swipe.dx = dx;
+    if (swipe.view && !reducedMotion.matches) {
+      swipe.view.style.transition = 'none';
+      swipe.view.style.transform = `translateX(${dx * 0.9}px)`;
+    }
+  }, { passive: true });
+  function endSwipe(cancelled) {
+    const s = swipe;
+    swipe = null;
+    if (!s || s.axis !== 'x') return;
+    const dx = s.dx;
+    const go = !cancelled && (Math.abs(dx) > SWIPE_MIN || (Math.abs(dx) > SWIPE_FLICK_MIN && Math.abs(s.v) > SWIPE_FLICK
+      && Math.sign(s.v) === Math.sign(dx)));
+    const el = s.view;
+    if (reducedMotion.matches || !el) {
+      if (el) el.style.transform = '';
+      if (go) goTab(dx < 0 ? 1 : -1);
+      return;
+    }
+    const from = dx * 0.9;
+    if (!go) return slideView(el, from, 0, SWIPE_MS);
+    const w = window.innerWidth;
+    const dir = dx < 0 ? 1 : -1;
+    slideView(el, from, -dir * w, Math.round(SWIPE_MS * 0.6), () => {
+      // The new view slides in once the route has shown it (after the hashchange handler above).
+      window.addEventListener('hashchange', () => {
+        el.style.transform = '';
+        const next = currentView();
+        if (next) slideView(next, dir * w * 0.35, 0, SWIPE_MS);
+      }, { once: true });
+      goTab(dir);
+    });
+  }
+  $('screen').addEventListener('touchend', () => endSwipe(false), { passive: true });
+  $('screen').addEventListener('touchcancel', () => endSwipe(true), { passive: true });
+
   // SegmentedControl: Bibliotecă / Urmează
   function setSegment(which, focus) {
     segment = which;
@@ -447,9 +610,13 @@
 
   // ---------- polling ----------
   function stopPolling() { clearTimeout(timer); timer = null; }
+  // Every 5 s; while the PC does not answer, a gentle backoff up to 1 min (coming back to the
+  // app or the network returning retries at once).
   function schedule() {
     stopPolling();
-    if (document.visibilityState === 'visible') timer = setTimeout(refresh, POLL_MS);
+    if (document.visibilityState !== 'visible') return;
+    const wait = offline ? Math.min(60000, POLL_MS * 2 ** Math.min(offlineTries, 4)) : POLL_MS;
+    timer = setTimeout(refresh, wait);
   }
   async function refresh() {
     stopPolling();
@@ -457,8 +624,16 @@
       const s = await api('/api/status');
       $('login').hidden = true;
       $('app').hidden = false;
-      render(s);
-      saveLast(s);
+      const cached = !!s._cachedAt || offline;
+      if (cached) {
+        offlineTries += 1;
+        s._at = s._cachedAt || s._at || null;
+        delete s._cachedAt;
+        render(s, true);
+      } else {
+        render(s);
+        saveLast(s);
+      }
       loadConvert();
       if (currentTab() === 'seriale') { if (detailId != null) loadDetail(); else loadSeries(); }
       const movieOpen = movieInfo && !$('info-sheet').hidden;
@@ -469,15 +644,13 @@
         $('login').hidden = true;
         $('app').hidden = false;
         setOffline(true);
-        if (!last) {
-          const cached = loadLast();
-          if (cached) render(cached, true);
-          else renderEmpty();
-        }
+        offlineTries += 1;
+        if (!last) renderEmpty(); // nothing saved on this device yet
       } else if (last) {
         $('updated').textContent = e.message;
       }
     }
+    if (starting) { starting = false; applyDisabled(); }
     schedule();
   }
   document.addEventListener('visibilitychange', () => {
@@ -496,7 +669,8 @@
     renderDownload(s.downloads);
     renderLibrary(s.library, svc);
     renderNext(s.waiting, s.downloads);
-    renderSeed(s.torrents);
+    renderSeed(s.torrents, s.ratio_boost);
+    renderEvent(s.ratio_boost, s.torrents);
     renderDisk(s.pc || {});
     renderServices(svc);
     renderNotify(s.notifications);
@@ -674,21 +848,192 @@
       h('div', 'li-head', name, h('span', 'data', value)),
       bar(pct, ''));
   }
-  function renderSeed(list) {
+  function renderSeed(list, rb) {
     const box = $('seed');
     if (list == null) return fill(box, card(down('qBittorrent'), true));
     const ratio = list.filter((t) => t.ratio_boost);
     const hr = list.filter((t) => !t.ratio_boost);
     const main = hr.length ? h('div', 'group', ...hr.map(seedRow)) : card('Niciun torrent FileList la seed.');
-    if (!ratio.length) return fill(box, main);
+    const ev = liveEvent(rb);
+    if (!ratio.length && !ev) return fill(box, main);
     const title = h('span', 'body-strong', 'Pentru rație');
     title.setAttribute('role', 'heading');
     title.setAttribute('aria-level', '3');
-    const hours = ratio[0].ratio_seed_hours || 48;
+    const hours = (ratio[0] && ratio[0].ratio_seed_hours) || 48;
+    const line = ev ? h('p', 'meta accent', `Eveniment FileList: ${eventFlags(ev)}, încă ${leftText(ev.until - nowSec())}`
+      + ` · până la ${torrentsText(ev.max_active)}`) : null;
     fill(box, main,
       h('div', 'sec-head', title, h('span', 'meta muted', `freeleech, ${n0.format(hours)}${NBSP}h`)),
-      h('div', 'group', ...ratio.map(ratioRow)));
+      ratio.length ? h('div', 'group', ...ratio.map(ratioRow)) : null,
+      line);
   }
+
+  // ---------- Acasă: Eveniment FileList (the ratio boost's event mode) ----------
+  // FileList's global freeleech / double upload does not show in Prowlarr's flags, so the user
+  // switches it on here; the server keeps it and ends it by itself (POST /api/ratio/event).
+  const evDraft = { freeleech: true, double_upload: true, days: 2 };
+  const EVENT_DAYS = [[1, '1 zi'], [2, '2 zile'], [3, '3 zile'], [7, '7 zile']];
+  const torrentsText = (n) => (n === 1 ? '1 torent' : n % 100 >= 20 || (n && n % 100 === 0) ? `${n} de torente` : `${n} torente`);
+  // The running event of a status' `ratio_boost` (null when off, ended, or the job is disabled).
+  const liveEvent = (rb) => (rb && rb.enabled && rb.event && rb.event.until > nowSec() ? rb.event : null);
+  function eventFlags(e) {
+    if (e.freeleech && e.double_upload) return 'freeleech + double upload';
+    return e.freeleech ? 'freeleech' : 'double upload';
+  }
+  // "1 z 23 h", "5 h 10 min", "12 min".
+  function leftText(sec) {
+    const m = Math.max(0, Math.floor(sec / 60));
+    const d = Math.floor(m / 1440), hh = Math.floor((m % 1440) / 60), mm = m % 60;
+    if (d) return `${d}${NBSP}z ${hh}${NBSP}h`;
+    if (hh) return `${hh}${NBSP}h ${mm}${NBSP}min`;
+    return `${Math.max(1, mm)}${NBSP}min`;
+  }
+  // "azi la 23:10", "mâine la 09:00", "joi la 14:30", "7 dec., 14:30".
+  function untilText(ts) {
+    const d = new Date(ts * 1000);
+    const now = new Date(nowSec() * 1000);
+    const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const diff = Math.round((day(d) - day(now)) / 86400000);
+    const at = hhmm(d);
+    if (diff === 0) return `azi la ${at}`;
+    if (diff === 1) return `mâine la ${at}`;
+    if (diff > 1 && diff < 7) return `${d.toLocaleDateString('ro-RO', { weekday: 'long' })} la ${at}`;
+    return `${d.toLocaleDateString('ro-RO', { day: 'numeric', month: 'short' })}, ${at}`;
+  }
+  // A control of the event (disabled while offline or while a request runs).
+  function evControl(tag, cls, onClick, key, ...children) {
+    const b = h(tag, cls, ...children);
+    b.type = 'button';
+    b.dataset.ev = '1';
+    if (key) b.dataset.key = key;
+    b.disabled = offline || eventBusy;
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function renderEvent(rb, torrents) {
+    const sec = $('sec-event');
+    sec.hidden = !(rb && rb.enabled);
+    if (sec.hidden) return;
+    const box = $('event');
+    const meta = $('event-meta');
+    const ev = liveEvent(rb);
+    const probe = rb.dry_run ? h('p', 'meta muted', 'Mod de probă: doar notez în jurnal ce aș lua.') : null;
+    if (!ev) {
+      meta.className = 'meta muted';
+      meta.textContent = 'oprit';
+      keepFocus(box, () => fill(box, h('div', 'card event-card',
+        h('p', 'meta muted', 'Ai văzut pe FileList bannerul de freeleech sau double upload global? Pornește modul '
+          + `eveniment și țin la seed până la ${torrentsText(rb.event_max_active || 7)} cât ține.`),
+        probe,
+        evControl('button', 'btn btn-primary', openEventSheet, 'event-start', 'Pornește evenimentul'))));
+      return;
+    }
+    meta.className = 'meta accent';
+    meta.textContent = 'activ';
+    const now = nowSec();
+    const total = ev.until - ev.started;
+    const done = ev.started > 0 && total > 0 ? (now - ev.started) / total * 100 : null;
+    const active = (torrents || []).filter((t) => t.ratio_boost).length;
+    const tags = h('div', 'event-tags',
+      ev.freeleech ? h('span', 'pill pill-live', 'Freeleech') : null,
+      ev.double_upload ? h('span', 'pill pill-live', 'Double upload') : null);
+    let progress = null;
+    if (done != null) {
+      const b = bar(done);
+      b.setAttribute('aria-label', 'Cât a trecut din eveniment');
+      progress = h('div', 'event-bar', b,
+        h('div', 'bar-line data', h('span', '', `a pornit ${untilText(ev.started)}`), h('span', '', `se termină ${untilText(ev.until)}`)));
+    }
+    keepFocus(box, () => fill(box, h('div', 'card event-card',
+      tags,
+      h('div', 'event-left',
+        h('span', 'title-card', `încă ${leftText(ev.until - now)}`),
+        done == null ? h('span', 'data muted', `până ${untilText(ev.until)}`) : null),
+      progress,
+      h('p', 'data muted', `Până la ${torrentsText(ev.max_active)} la seed, acum ${n0.format(active)}.`),
+      probe,
+      evControl('button', 'btn btn-plain btn-on-surface', openEventStop, 'event-stop', 'Oprește evenimentul'))));
+  }
+
+  function switchRow(label, key) {
+    const on = !!evDraft[key];
+    const b = evControl('button', 'switch-row body-strong', () => { evDraft[key] = !evDraft[key]; refreshInfo(); }, 'ev-' + key,
+      h('span', '', label), h('span', 'switch'));
+    b.setAttribute('role', 'switch');
+    b.setAttribute('aria-checked', String(on));
+    return b;
+  }
+  function openEventSheet() {
+    if (offline) return;
+    openInfo(() => {
+      const rb = last && last.ratio_boost;
+      if (!rb || !rb.enabled) return closeSheet();
+      const days = h('div', 'choices', ...EVENT_DAYS.map(([n, label]) => {
+        const c = evControl('button', 'choice', () => { evDraft.days = n; refreshInfo(); }, 'ev-days-' + n, label);
+        c.setAttribute('role', 'radio');
+        c.setAttribute('aria-checked', String(evDraft.days === n));
+        return c;
+      }));
+      days.setAttribute('role', 'radiogroup');
+      days.setAttribute('aria-labelledby', 'ev-days-label');
+      const label = h('p', 'body-strong', 'Cât ține');
+      label.id = 'ev-days-label';
+      const any = evDraft.freeleech || evDraft.double_upload;
+      const until = nowSec() + evDraft.days * 86400;
+      const base = `Până ${untilText(until)} țin la seed până la ${torrentsText(rb.event_max_active || 7)}`;
+      let summary = 'Alege freeleech, double upload sau amândouă.';
+      if (evDraft.freeleech) summary = `${base} și iau și torentele fără freeleech în Prowlarr.`;
+      else if (evDraft.double_upload) summary = `${base}, tot doar freeleech, cu scor dublu.`;
+      const go = evControl('button', 'btn btn-primary', startEvent, 'ev-go', 'Pornește');
+      if (!any) { go.disabled = true; go.dataset.evOff = '1'; }
+      fillInfo('Pornești modul eveniment?', 'Doar dacă FileList arată acum bannerul global.',
+        h('div', 'sheet-group', switchRow('Freeleech global', 'freeleech'), switchRow('Double upload global', 'double_upload')),
+        label, days,
+        h('p', 'meta ' + (any ? 'muted' : 'accent'), summary),
+        go);
+    });
+  }
+  function openEventStop() {
+    if (offline) return;
+    openInfo(() => {
+      const rb = last && last.ratio_boost;
+      if (!liveEvent(rb)) return closeSheet();
+      fillInfo('Oprești evenimentul?', null,
+        h('p', 'body', `Nu mai iau torente noi până rămân sub ${torrentsText(rb.max_active || 3)}. `
+          + 'Cele luate rămân la seed cât era stabilit.'),
+        evControl('button', 'btn btn-primary', stopEvent, 'ev-stop-go', 'Oprește evenimentul'));
+    });
+  }
+  async function eventAction(path, body, okText) {
+    if (eventBusy) return;
+    eventBusy = true;
+    applyDisabled();
+    try {
+      const r = await api(path, body);
+      closeSheet();
+      if (r.ratio_boost && last) {
+        last.ratio_boost = r.ratio_boost;
+        renderEvent(last.ratio_boost, last.torrents);
+        renderSeed(last.torrents, last.ratio_boost);
+      }
+      toast(r.demo ? 'Mod demo: nu se schimbă nimic.' : okText(r.ratio_boost));
+    } catch (e) {
+      if (e.message !== 'auth') toast(e.message, true);
+    } finally {
+      eventBusy = false;
+      applyDisabled();
+    }
+  }
+  function startEvent() {
+    eventAction('/api/ratio/event',
+      { hours: evDraft.days * 24, freeleech: evDraft.freeleech, double_upload: evDraft.double_upload },
+      (rb) => {
+        const ev = rb && rb.event;
+        return ev ? `Modul eveniment a pornit, până ${untilText(ev.until)}.` : 'Modul eveniment a pornit.';
+      });
+  }
+  const stopEvent = () => eventAction('/api/ratio/event/stop', {}, () => 'Modul eveniment s-a oprit.');
 
   // ---------- Conversie pentru TV: the batch status (GET /api/convert, cheap, every poll) ----------
   // It feeds the Acasă banner, the Seriale action bar, the episode pills and the open sheet.
@@ -708,7 +1053,8 @@
       const before = job;
       job = c.job || null;
       convertInfo = c;
-      const ended = before && before.running && !(job && job.running);
+      // A saved copy (PC unreachable) never announces an end.
+      const ended = before && before.running && !(job && job.running) && !('_cachedAt' in c);
       const itemsGrew = job && before && (job.items || []).length > (before.items || []).length;
       if (ended && job && job.summary && !c.demo) toast(job.summary);
       if (ended || itemsGrew) { seriesAt = 0; if (detailId != null) loadDetail(true); }
@@ -1623,7 +1969,7 @@
   });
   $('logout').addEventListener('click', async () => {
     try { await api('/api/logout', {}); } catch (e) { /* ignore */ }
-    forgetLast();
+    forgetCache();
     last = null;
     showLogin();
   });
@@ -1632,7 +1978,7 @@
     applyDisabled();
     try {
       await api('/api/logout-all', {});
-      forgetLast();
+      forgetCache();
       last = null;
       showLogin();
       toast('Ai ieșit de pe toate dispozitivele.');
@@ -1655,5 +2001,15 @@
   drawDots();
   route();
   if (location.hash === '#login') showLogin(); // for screenshots of the login screen
-  else refresh();
+  else {
+    // The last data at once (no blank screen while a far-away PC times out); the status
+    // request then replaces it, or marks it offline, or asks for the PIN (401).
+    const saved = loadLast();
+    if (saved) {
+      starting = true;
+      $('app').hidden = false;
+      render(saved, true);
+    }
+    refresh();
+  }
 })();

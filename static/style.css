@@ -31,7 +31,7 @@
 }
 
 * { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; background: var(--bg); }
+html { -webkit-text-size-adjust: 100%; background: var(--bg); overscroll-behavior-x: none; }
 body {
   margin: 0;
   min-height: 100vh;
@@ -448,6 +448,67 @@ a { color: inherit; }
 .fact dd { margin: 0; min-width: 0; color: var(--ink); text-align: right; overflow-wrap: anywhere; }
 .banner-lines { display: grid; gap: 2px; }
 .banner .btn-text { justify-self: start; display: inline-flex; align-items: center; }
+
+/* ---------- Eveniment FileList (Acasă): the card and its sheet ---------- */
+.event-card { display: grid; gap: var(--space-3); }
+.event-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.event-left { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: var(--space-1) var(--space-3); }
+.event-left .title-card { font-variant-numeric: tabular-nums; }
+.event-bar { display: grid; gap: var(--space-1); }
+.sheet-group { background: var(--surface-2); border-radius: var(--radius-lg); padding: 2px var(--space-4); }
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: var(--size-tap);
+  padding: 10px 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+}
+.switch-row:last-child { border-bottom: 0; }
+.switch-row:disabled { opacity: 0.45; }
+.switch {
+  flex: none;
+  position: relative;
+  width: 44px;
+  height: 26px;
+  border-radius: var(--radius-pill);
+  background: var(--line);
+  transition: background 200ms ease-out;
+}
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--ink);
+  transition: transform 200ms ease-out;
+}
+.switch-row[aria-checked="true"] .switch { background: var(--accent); }
+.switch-row[aria-checked="true"] .switch::after { transform: translateX(18px); background: var(--on-accent); }
+.choices { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-2); }
+.choice {
+  min-height: var(--size-tap);
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.choice[aria-checked="true"] { background: var(--accent); color: var(--on-accent); }
+.choice:disabled { opacity: 0.45; }
 
 /* ---------- Stepper (the Seriale action bar) ---------- */
 .stepper {

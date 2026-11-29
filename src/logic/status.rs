@@ -156,6 +156,7 @@ pub async fn status(app: &Arc<AppState>) -> Value {
     let warnings = hr_warnings(&torrents);
     out.insert("torrents".into(), if qbittorrent.is_some() { Value::Array(torrents) } else { Value::Null });
     out.insert("hr_warnings".into(), Value::Array(warnings));
+    out.insert("ratio_boost".into(), crate::jobs::ratio_boost::api_view(app, now as i64));
     out.insert("power".into(), power_status(app));
     out.insert("settings".into(), app.config.settings());
     out.insert("notifications".into(), notifications_status(app));
@@ -171,6 +172,7 @@ pub fn demo_status(app: &Arc<AppState>) -> Value {
         app.config.settings(),
         played,
         crate::auth::session::now(),
+        crate::jobs::ratio_boost::api_view(app, crate::auth::session::now() as i64),
     )
 }
 
@@ -355,8 +357,8 @@ mod tests {
         testutil::app(cfg)
     }
 
-    const KEYS: [&str; 14] = ["app_name", "server_time", "dry_run", "pc", "services", "now_playing", "downloads",
-                              "waiting", "library", "torrents", "hr_warnings", "power", "settings", "notifications"];
+    const KEYS: [&str; 15] = ["app_name", "server_time", "dry_run", "pc", "services", "now_playing", "downloads",
+                              "waiting", "library", "torrents", "hr_warnings", "ratio_boost", "power", "settings", "notifications"];
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn status_from_every_service() {
@@ -529,7 +531,7 @@ mod tests {
         let st = status(&app).await;
         let keys: Vec<&String> = st.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["app_name", "server_time", "dry_run", "demo", "pc", "services", "now_playing", "downloads", "waiting",
-                          "library", "torrents", "hr_warnings", "power", "settings", "notifications"]);
+                          "library", "torrents", "hr_warnings", "ratio_boost", "power", "settings", "notifications"]);
         assert_eq!((st["demo"].clone(), st["dry_run"].clone(), st["pc"]["hostname"].clone()), (json!(true), json!(true), json!("DEMO-PC")));
         assert_eq!(st["library"][2], json!({"title": "The Godfather", "year": 1972, "radarr_id": 1, "poster": "/img/movie/1",
                                             "size_gb": 19.0, "ro_subs": true}));
