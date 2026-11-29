@@ -59,6 +59,12 @@ a { color: inherit; }
 .screen {
   max-width: var(--size-content);
   margin: 0 auto;
+  /* Tab swipe: horizontal drags belong to the page script (the browser only pans vertically, so a
+     swipe never scrolls the page as well), and a view slid sideways never widens the page. clip,
+     not hidden: no scroll container, so the sticky action bar keeps working. Horizontal
+     scrollers (season chips) are scroll containers of their own and still pan sideways. */
+  touch-action: pan-y pinch-zoom;
+  overflow-x: clip;
   padding: calc(var(--safe-top) + var(--space-4)) calc(var(--safe-right) + var(--space-4))
            calc(var(--tabbar-h) + var(--safe-bottom) + var(--space-6)) calc(var(--safe-left) + var(--space-4));
   display: grid;

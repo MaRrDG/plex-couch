@@ -4,7 +4,7 @@
 // Posters (/img/*) are cached in their own bounded cache (least recently used out), so they show
 // offline too. The page keeps its own copy of the last /api answers (app.js, Cache API).
 
-const VERSION = 'plex-couch-v12';
+const VERSION = 'plex-couch-v13';
 const IMG_CACHE = 'plex-couch-img-v1';
 const IMG_MAX = 300;
 const IMG_TIMEOUT_MS = 8000;
