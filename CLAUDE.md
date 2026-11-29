@@ -31,7 +31,10 @@ Details on how each job works are in `docs/`; this file is the short list of wha
 - Profile "4K Samsung TV" (id 7): WEB/Bluray 2160p first (cutoff WEB 2160p, max 250 MB/min),
   falls back to 1080p, then 720p, with upgrades on. Bluray-1080p is capped at 140 MB/min.
   Freeleech custom format +45, Dolby Vision -40, DV without HDR10 -10000.
-- Removing a movie from the Watchlist deletes it (Radarr `listSyncLevel=removeAndDelete`).
+- Removing a movie from the Watchlist deletes it through plex-couch's Radarr cleanup (tmdb id
+  seen on the Watchlist, 2 misses 5 min apart, at most 2 per run). Radarr's own
+  `listSyncLevel=removeAndDelete` never runs: the forced per-list sync every 3 min keeps the
+  list "recent", so Radarr's full sync skips it. Leave `listSyncLevel` as is; it is harmless.
 - Naming includes the IMDb/TVDB id (`{imdb-...}`, `{tvdb-...}`) so Plex cannot mismatch. Keep it.
 
 ### The TV (Samsung QE43Q60DAU) and playback
