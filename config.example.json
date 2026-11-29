@@ -76,6 +76,9 @@
       "dry_run": true,
       "grace_hours": 24
     },
+    "season_guard": {
+      "enabled": true
+    },
     "convert": {
       "ffmpeg_bin": "",
       "tmp_dir": "D:\\Media\\Downloads\\.reencode",

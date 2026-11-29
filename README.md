@@ -173,6 +173,18 @@ still kept).
     check keeps the item; files under the downloads folder are never touched. Each deletion
     sends "Am șters sezonul N din <serial> (X,X GB), l-ai văzut" / "Am șters filmul <titlu>
     (X,X GB), l-ai văzut".
+- **Season guard** (every 30 seconds, first run 20 seconds after start; on by default, off with
+  `jobs.season_guard.enabled: false`): Sonarr's qBittorrent download client adds torrents
+  **stopped** (its "Initial State"), so a wrong-season grab (XEM scene numbering: Lupin's TVDB
+  S01E06-10 is scene S02) can be dropped before it ever announces to FileList. A stopped
+  `sonarr` torrent with 0 bytes downloaded is matched to Sonarr's queue (`downloadId`) and its
+  episodes: all monitored (and their seasons) means it is started; any unmonitored one means
+  its queue items are removed with a blocklist (`DELETE /api/v3/queue/bulk?removeFromClient=true&
+  blocklist=true&skipRedownload=true`) and ntfy says "Am oprit <serial> <release>: nu e sezonul
+  curent (doar S01 e monitorizat)". Not in the queue yet, no mapping or a failed call: it waits;
+  still unresolved after 15 minutes, it is started anyway (WARNING). With no stopped 0-byte
+  `sonarr` torrent, Sonarr is not even asked. A torrent that downloaded any byte, or of
+  another category, is never touched. Dry-run only logs.
 - **Ratio boost** (every 60 minutes, first run 6 minutes after start; **off and dry-run by
   default**: set `jobs.ratio_boost.enabled` to `true`, it then only logs "ratio boost (dry-run):
   would add ..." until `dry_run` is `false`): raises the FileList ratio by keeping up to

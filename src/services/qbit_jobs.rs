@@ -132,6 +132,19 @@ impl QbitJobs {
         Ok(())
     }
 
+    /// Start a stopped torrent: `POST /api/v2/torrents/start` (qBittorrent 5), else
+    /// `/api/v2/torrents/resume` (4.x answers 404 to `start`).
+    pub async fn start(&self, hash: &str) -> UpResult<()> {
+        let form = format!("hashes={}", urlencode(hash));
+        match self.call(Method::POST, "/api/v2/torrents/start", Some(form.clone())).await {
+            Err(UpstreamError::Status(404)) => {
+                self.call(Method::POST, "/api/v2/torrents/resume", Some(form)).await?;
+                Ok(())
+            }
+            r => r.map(|_| ()),
+        }
+    }
+
     /// `GET /api/v2/torrents/categories`: the category names.
     pub async fn categories(&self) -> UpResult<Vec<String>> {
         let b = self.call(Method::GET, "/api/v2/torrents/categories", None).await?;

@@ -111,6 +111,19 @@ impl Arr {
         self.paged("/queue?includeUnknownMovieItems=true&includeUnknownSeriesItems=true").await
     }
 
+    /// Sonarr: every queue record with its episode and series (all pages).
+    pub async fn queue_with_episodes(&self) -> UpResult<Vec<Value>> {
+        self.paged("/queue?includeEpisode=true&includeSeries=true").await
+    }
+
+    /// `DELETE /queue/bulk?removeFromClient=true&blocklist=true&skipRedownload=true`
+    /// `{"ids": [...]}`: drops the downloads from the client and blocklists the releases.
+    pub async fn queue_remove_blocklist(&self, ids: &[i64]) -> UpResult<()> {
+        let path = "/queue/bulk?removeFromClient=true&blocklist=true&skipRedownload=true";
+        self.send(Method::DELETE, path, Some(&json!({"ids": ids}))).await?;
+        Ok(())
+    }
+
     /// `GET /manualimport?downloadId=..&<movieId|seriesId>=..&filterExistingFiles=false`.
     pub async fn manual_import(&self, download_id: &str, id_param: &str, id: i64) -> UpResult<Vec<Value>> {
         let dl = urlencode(download_id);
