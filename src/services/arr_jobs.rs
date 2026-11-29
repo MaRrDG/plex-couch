@@ -241,10 +241,10 @@ impl Arr {
         Ok(())
     }
 
-    /// Radarr `DELETE /movie/<id>?deleteFiles=true&addImportListExclusion=true`: the movie,
+    /// Radarr `DELETE /movie/<id>?deleteFiles=true&addImportExclusion=true`: the movie,
     /// its folder, and an exclusion so no import list (the Plex Watchlist) adds it again.
     pub async fn delete_movie_excluded(&self, id: i64) -> UpResult<()> {
-        self.send(Method::DELETE, &format!("/movie/{id}?deleteFiles=true&addImportListExclusion=true"), None).await?;
+        self.send(Method::DELETE, &format!("/movie/{id}?deleteFiles=true&addImportExclusion=true"), None).await?;
         Ok(())
     }
 
