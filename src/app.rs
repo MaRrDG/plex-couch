@@ -72,6 +72,8 @@ pub struct AppState {
     pub notifier: Notifier,
     /// "Shut down after the movie": memory only, a restart disarms it.
     pub after_movie: Mutex<Option<AfterMovie>>,
+    /// The seed keeper's last H&R guard inputs (`logic::hr_guard`), memory only.
+    pub hr_report: Mutex<Option<crate::logic::hr_guard::HrReport>>,
     /// The TV conversion: batch status, start/stop requests, the cached series list.
     pub convert: crate::jobs::convert::Control,
     /// The manual RO translations: their queue, the job's wake-up, Bazarr's translator.
@@ -113,6 +115,7 @@ impl AppState {
             actions,
             notifier,
             after_movie: Mutex::new(None),
+            hr_report: Mutex::new(None),
             convert: crate::jobs::convert::Control::new(),
             subs: Default::default(),
             disk_drive: Mutex::new("D:".into()),

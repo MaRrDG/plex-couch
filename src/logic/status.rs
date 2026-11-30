@@ -9,7 +9,10 @@ use crate::app::AppState;
 use crate::logic::images::poster_url;
 use crate::logic::movies::{bazarr_ro_map, queue_movie_ids, summarize_library, summarize_queue_record, summarize_waiting};
 use crate::logic::power::{is_tv_player, power_status};
-use crate::logic::torrents::{hr_warnings, mark_ratio, sort_torrents, summarize_torrent, torrent_title, torrent_title_map, SeedInfo};
+use crate::logic::hr_guard::{self, HrEval};
+use crate::logic::torrents::{
+    hr_warnings, is_ratio_boost, mark_ratio, release_title, sort_torrents, summarize_torrent, torrent_title, torrent_title_map, SeedInfo,
+};
 use crate::log_debug;
 use crate::services::{UpResult, UpstreamError};
 use serde_json::{json, Map, Value};
@@ -61,7 +64,9 @@ pub fn ratio_view(app: &AppState) -> RatioView {
 }
 
 /// The seeding list: FileList torrents with Radarr titles and the seed keeper's view; the
-/// ratio boost's torrents (its category) are marked by [`mark_ratio`] instead.
+/// ratio boost's torrents (its category) are marked by [`mark_ratio`] instead. Every item
+/// carries the H&R guard's `hr_deadline`, `hr_need_hours`, `hr_at_risk`, `hr_missed` (null /
+/// false when the guard does not look at it).
 pub fn build_torrents(
     torrents: &[Value],
     history: Option<&[Value]>,
@@ -69,6 +74,7 @@ pub fn build_torrents(
     movies: Option<&[Value]>,
     seeds: &HashMap<String, SeedInfo>,
     ratio: Option<&RatioView>,
+    hr: Option<&HashMap<String, HrEval>>,
 ) -> Vec<Value> {
     let titles = torrent_title_map(history, queue, movies);
     let mut out: Vec<Value> = torrents
@@ -76,18 +82,66 @@ pub fn build_torrents(
         .map(|t| {
             let hash = t.get("hash").and_then(Value::as_str).unwrap_or("").to_lowercase();
             let cat = t.get("category").and_then(Value::as_str).unwrap_or("");
-            match ratio.filter(|r| !r.category.is_empty() && r.category == cat) {
+            let mut s = match ratio.filter(|r| !r.category.is_empty() && r.category == cat) {
                 Some(r) => {
                     let mut s = summarize_torrent(t, None, None);
                     mark_ratio(&mut s, t, r.seed_hours);
                     s
                 }
                 None => summarize_torrent(t, Some(&torrent_title(t, Some(&titles))), seeds.get(&hash)),
+            };
+            if let Some(o) = s.as_object_mut() {
+                for (k, v) in hr_guard::eval_fields(hr.and_then(|m| m.get(&hash))) {
+                    o.insert(k.into(), v);
+                }
             }
+            s
         })
         .collect();
     sort_torrents(&mut out);
     out
+}
+
+/// The H&R guard for the status: every completed `radarr` / `sonarr` / ratio torrent of the
+/// FileList list, by lower-case hash (no calls: qBittorrent's list and the ledger snapshot).
+pub fn hr_map(
+    torrents: &[Value],
+    seeds: &HashMap<String, SeedInfo>,
+    ratio_category: &str,
+    now: i64,
+    s: &hr_guard::Settings,
+    tz: &dyn hr_guard::LocalTz,
+) -> HashMap<String, HrEval> {
+    if !s.enabled {
+        return HashMap::new();
+    }
+    let rc = ratio_category.trim().to_ascii_lowercase();
+    let cats: Vec<&str> = ["radarr", "sonarr", rc.as_str()].into_iter().filter(|c| !c.is_empty()).collect();
+    torrents
+        .iter()
+        .filter_map(|t| {
+            let hash = t.get("hash").and_then(Value::as_str).unwrap_or("").to_lowercase();
+            let seeded = seeds.get(&hash).and_then(|x| x.seconds);
+            hr_guard::input_of(t, seeded, &cats)
+        })
+        .map(|i| (i.hash.clone(), hr_guard::evaluate(&i, now, s, tz, false)))
+        .collect()
+}
+
+/// `hr_risk`: how many torrents are at risk / missed, and the one with the nearest deadline
+/// (`title`, `deadline`, `need_hours`), from the built list.
+pub fn hr_risk(list: &[Value]) -> Value {
+    let risky: Vec<&Value> = list.iter().filter(|t| t.get("hr_at_risk") == Some(&Value::Bool(true))).collect();
+    let missed = list.iter().filter(|t| t.get("hr_missed") == Some(&Value::Bool(true))).count();
+    let worst = risky.iter().min_by_key(|t| t.get("hr_deadline").and_then(Value::as_i64).unwrap_or(i64::MAX)).map(|t| {
+        let title = if is_ratio_boost(t) {
+            release_title(t.get("name").and_then(Value::as_str))
+        } else {
+            t.get("title").and_then(Value::as_str).unwrap_or("").to_string()
+        };
+        json!({"title": title, "deadline": t["hr_deadline"], "need_hours": t["hr_need_hours"]})
+    });
+    json!({"count": risky.len(), "missed": missed, "worst": worst})
 }
 
 /// The full status JSON.
@@ -120,17 +174,14 @@ pub async fn status(app: &Arc<AppState>) -> Value {
         "bazarr": bazarr.is_some(),
         "qbittorrent": qbittorrent.is_some(),
     });
-    let torrents = build_torrents(
-        qbittorrent.as_deref().unwrap_or(&[]),
-        history.as_deref(),
-        queue.as_deref(),
-        movies.as_deref(),
-        &seed_snapshot(app),
-        Some(&ratio_view(app)),
-    );
+    let now = crate::auth::session::now();
+    let seeds = seed_snapshot(app);
+    let rv = ratio_view(app);
+    let raw = qbittorrent.as_deref().unwrap_or(&[]);
+    let hr = hr_map(raw, &seeds, &rv.category, now as i64, &hr_guard::settings(app), &hr_guard::SystemTz);
+    let torrents = build_torrents(raw, history.as_deref(), queue.as_deref(), movies.as_deref(), &seeds, Some(&rv), Some(&hr));
     let ro_map = bazarr.as_deref().map(bazarr_ro_map);
     let queue_ids = queue_movie_ids(queue.as_deref().unwrap_or(&[]));
-    let now = crate::auth::session::now();
 
     let mut out = Map::new();
     out.insert("app_name".into(), json!(app.config.app_name()));
@@ -154,8 +205,10 @@ pub async fn status(app: &Arc<AppState>) -> Value {
         movies.as_ref().map(|m| Value::Array(summarize_library(m, ro_map.as_ref()))).unwrap_or(Value::Null),
     );
     let warnings = hr_warnings(&torrents);
+    let risk = hr_risk(&torrents);
     out.insert("torrents".into(), if qbittorrent.is_some() { Value::Array(torrents) } else { Value::Null });
     out.insert("hr_warnings".into(), Value::Array(warnings));
+    out.insert("hr_risk".into(), risk);
     out.insert("ratio_boost".into(), crate::jobs::ratio_boost::api_view(app, now as i64));
     out.insert("power".into(), power_status(app));
     out.insert("settings".into(), app.config.settings());
@@ -357,8 +410,8 @@ mod tests {
         testutil::app(cfg)
     }
 
-    const KEYS: [&str; 15] = ["app_name", "server_time", "dry_run", "pc", "services", "now_playing", "downloads",
-                              "waiting", "library", "torrents", "hr_warnings", "ratio_boost", "power", "settings", "notifications"];
+    const KEYS: [&str; 16] = ["app_name", "server_time", "dry_run", "pc", "services", "now_playing", "downloads",
+                              "waiting", "library", "torrents", "hr_warnings", "hr_risk", "ratio_boost", "power", "settings", "notifications"];
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn status_from_every_service() {
@@ -484,13 +537,13 @@ mod tests {
         let raw = [json!({"hash": H1, "name": "X.2020.1080p", "state": "stalledUP", "progress": 1, "ratio": 0.1, "seeding_time": 60})];
         let mut seeds = HashMap::new();
         seeds.insert(H1.to_string(), SeedInfo { seconds: Some(50.0 * 3600.0), watched: Some(false), waiting_watch: Some(true) });
-        let t = build_torrents(&raw, None, None, None, &seeds, None);
+        let t = build_torrents(&raw, None, None, None, &seeds, None, None);
         assert_eq!((t[0]["hr"].clone(), t[0]["watched"].clone(), t[0]["waiting_watch"].clone(), t[0]["seed_hours"].clone()),
                    (json!("safe"), json!(false), json!(true), json!(50.0)));
         // upper-case hashes from qBittorrent still match the lower-case ledger keys
         let up = [json!({"hash": H1.to_uppercase(), "progress": 1, "ratio": 0.1})];
-        assert_eq!(build_torrents(&up, None, None, None, &seeds, None)[0]["waiting_watch"], json!(true));
-        assert_eq!(build_torrents(&raw, None, None, None, &HashMap::new(), None)[0]["hr"], json!("pending"));
+        assert_eq!(build_torrents(&up, None, None, None, &seeds, None, None)[0]["waiting_watch"], json!(true));
+        assert_eq!(build_torrents(&raw, None, None, None, &HashMap::new(), None, None)[0]["hr"], json!("pending"));
     }
 
     #[test]
@@ -503,7 +556,7 @@ mod tests {
         let mut seeds = HashMap::new();
         seeds.insert(H2.to_string(), SeedInfo { seconds: Some(1.0), watched: Some(false), waiting_watch: Some(true) });
         let rv = RatioView { category: "ratio".into(), seed_hours: 48.0 };
-        let t = build_torrents(&raw, None, None, None, &seeds, Some(&rv));
+        let t = build_torrents(&raw, None, None, None, &seeds, Some(&rv), None);
         let by: HashMap<&str, &Value> = t.iter().map(|x| (x["name"].as_str().unwrap(), x)).collect();
         let r = by["Fresh.Show.S01E07.1080p-GRP"];
         assert_eq!((r["ratio_boost"].clone(), r["title"].clone(), r["seed_hours"].clone(), r["hours_left"].clone(), r["uploaded"].clone()),
@@ -514,7 +567,7 @@ mod tests {
         assert_eq!(x["hr"], json!("pending"));
         assert_eq!(hr_warnings(&t).len(), 1, "only the radarr one warns");
         // Without the view nothing is marked (and the ratio one would warn).
-        let plain = build_torrents(&raw, None, None, None, &HashMap::new(), None);
+        let plain = build_torrents(&raw, None, None, None, &HashMap::new(), None, None);
         assert!(plain.iter().all(|x| x.get("ratio_boost").is_none()));
         assert_eq!(hr_warnings(&plain).len(), 2);
     }
@@ -531,13 +584,57 @@ mod tests {
         let st = status(&app).await;
         let keys: Vec<&String> = st.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["app_name", "server_time", "dry_run", "demo", "pc", "services", "now_playing", "downloads", "waiting",
-                          "library", "torrents", "hr_warnings", "ratio_boost", "power", "settings", "notifications"]);
+                          "library", "torrents", "hr_warnings", "hr_risk", "ratio_boost", "power", "settings", "notifications"]);
         assert_eq!((st["demo"].clone(), st["dry_run"].clone(), st["pc"]["hostname"].clone()), (json!(true), json!(true), json!("DEMO-PC")));
         assert_eq!(st["library"][2], json!({"title": "The Godfather", "year": 1972, "radarr_id": 1, "poster": "/img/movie/1",
                                             "size_gb": 19.0, "ro_subs": true}));
         assert!(String::from_utf8(crate::json::dumps(&st["library"])).unwrap().contains("\"size_gb\": 19.0"));
         assert!(st["now_playing"][0]["position"].as_i64().unwrap() >= 2843);
-        assert_eq!(st["torrents"].as_array().unwrap().len(), 4, "three H&R torrents and one of the ratio boost");
-        assert_eq!(st["hr_warnings"].as_array().unwrap().len(), 1);
+        assert_eq!(st["torrents"].as_array().unwrap().len(), 5, "four H&R torrents and one of the ratio boost");
+        assert_eq!(st["hr_warnings"].as_array().unwrap().len(), 2);
+        assert_eq!((st["hr_risk"]["count"].clone(), st["hr_risk"]["worst"]["title"].clone()), (json!(1), json!("Lupin S01")));
+        let lupin = st["torrents"].as_array().unwrap().iter().find(|t| t["title"] == json!("Lupin S01")).unwrap().clone();
+        assert_eq!((lupin["hr_at_risk"].clone(), lupin["hr_need_hours"].clone()), (json!(true), json!(30)));
+        assert!(lupin["hr_deadline"].as_i64().unwrap() > st["server_time"].as_f64().unwrap() as i64);
+    }
+
+    /// The H&R guard in the status: radarr / sonarr / ratio, completed, by the ledger; the
+    /// count and the nearest deadline on top. Fixed `now` and zone.
+    #[test]
+    fn hr_guard_fields_and_risk() {
+        use crate::logic::hr_guard::tests::{at, EET};
+        let now = at(2026, 11, 30, 1, 30);
+        let added = at(2026, 11, 29, 22, 0);
+        let raw = [
+            json!({"hash": H1, "name": "Lupin.S01.2160p.NF.WEB-DL.DDP5.1.H.265-GRP", "category": "sonarr", "state": "uploading",
+                   "progress": 1, "ratio": 0.05, "seeding_time": 99_999, "added_on": added}),
+            json!({"hash": H2, "name": "Fresh.Show.S01E07.1080p.WEB-GRP", "category": "ratio", "state": "uploading", "progress": 1,
+                   "ratio": 0.1, "seeding_time": 3600, "added_on": added - 3600}),
+            json!({"hash": H3, "name": "Downloading.2024.2160p", "category": "radarr", "progress": 0.5, "added_on": added}),
+            json!({"hash": H4, "name": "Old.2020.1080p", "category": "radarr", "progress": 1, "ratio": 0.2, "seeding_time": 3600,
+                   "added_on": added - 9 * 86_400}),
+        ];
+        let mut seeds = HashMap::new();
+        // The ledger (1.4 h) wins over qBittorrent's 27.8 h.
+        seeds.insert(H1.to_string(), SeedInfo { seconds: Some(1.4 * 3600.0), watched: None, waiting_watch: None });
+        let s = hr_guard::Settings::default();
+        let m = hr_map(&raw, &seeds, "ratio", now, &s, &EET);
+        assert_eq!(m.len(), 3, "the downloading one is skipped");
+        assert!(m[H1].at_risk && m[H2].at_risk && m[H4].missed);
+        let rv = RatioView { category: "ratio".into(), seed_hours: 48.0 };
+        let t = build_torrents(&raw, None, None, None, &seeds, Some(&rv), Some(&m));
+        let by: HashMap<&str, &Value> = t.iter().map(|x| (x["name"].as_str().unwrap(), x)).collect();
+        let l = by["Lupin.S01.2160p.NF.WEB-DL.DDP5.1.H.265-GRP"];
+        assert_eq!((l["hr_deadline"].clone(), l["hr_need_hours"].clone(), l["hr_at_risk"].clone(), l["hr_missed"].clone()),
+                   (json!(at(2026, 12, 6, 22, 0)), json!(48), json!(true), json!(false)));
+        let d = by["Downloading.2024.2160p"];
+        assert_eq!((d["hr_deadline"].clone(), d["hr_at_risk"].clone()), (Value::Null, json!(false)));
+        // The ratio torrent has the nearest deadline: worst, with its short name.
+        assert_eq!(hr_risk(&t), json!({"count": 2, "missed": 1,
+            "worst": {"title": "Fresh Show S01E07", "deadline": added - 3600 + 7 * 86_400, "need_hours": 48}}));
+        assert_eq!(hr_risk(&[]), json!({"count": 0, "missed": 0, "worst": null}));
+        // Off: nothing is evaluated.
+        let off = hr_guard::Settings { enabled: false, ..Default::default() };
+        assert!(hr_map(&raw, &seeds, "ratio", now, &off, &EET).is_empty());
     }
 }

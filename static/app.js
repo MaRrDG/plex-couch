@@ -672,6 +672,7 @@
     renderLibrary(s.library, svc);
     renderNext(s.waiting, s.downloads);
     renderSeed(s.torrents, s.ratio_boost);
+    renderHrRisk(s.hr_risk);
     renderEvent(s.ratio_boost, s.torrents);
     renderDisk(s.pc || {});
     renderServices(svc);
@@ -696,6 +697,7 @@
     fill($('services'), ...SERVICES.map(([, label]) => h('span', 'chip', label)));
     $('updated').textContent = '';
     $('pc-line').hidden = true;
+    $('hr-risk').hidden = true;
   }
 
   function renderPlaying(list, svc) {
@@ -816,7 +818,33 @@
     }
     return h('div', 'li',
       h('div', 'li-head', h('span', 'tile-label', t.title || ''), h('span', 'data', value)),
-      bar(pct, tone));
+      bar(pct, tone), hrLine(t));
+  }
+  // ---------- the H&R guard: deadline lines ----------
+  const DAYS_SHORT = ['dum.', 'lun.', 'mar.', 'mie.', 'joi', 'vin.', 'sâm.'];
+  // "dum. 23:58" (local time of a unix deadline).
+  function deadlineText(ts) {
+    const d = new Date(ts * 1000);
+    return `${DAYS_SHORT[d.getDay()]} ${hhmm(d)}`;
+  }
+  // Under a seeding row: "termen dum. 23:58 · risc" when the PC's usual hours will not cover it.
+  function hrLine(t) {
+    if (t.hr_at_risk && t.hr_deadline) {
+      return h('p', 'meta accent', `termen ${deadlineText(t.hr_deadline)} · risc`);
+    }
+    if (t.hr_missed) return h('p', 'meta muted', 'termenul de 7 zile a trecut');
+    return null;
+  }
+  // Acasă: one line while anything is at risk (count plus the nearest deadline).
+  function renderHrRisk(r) {
+    const box = $('hr-risk');
+    const w = r && r.count ? r.worst : null;
+    box.hidden = !w;
+    if (!w) return;
+    const one = `${w.title}: mai are ${n0.format(w.need_hours || 0)}${NBSP}h până ${deadlineText(w.deadline)}`;
+    box.textContent = r.count === 1
+      ? `Seed FileList în risc · ${one}`
+      : `${torrentsText(r.count)} în risc la seed · ${one}`;
   }
   // A release name cut to its useful part: "Blue.Planet.III.S01E05.The.Deep.2160p..." -> "Blue Planet III S01E05".
   // Cuts after the first season/episode token, else after a year that is not the first word,
@@ -848,7 +876,7 @@
     if (t.title) name.title = t.title;
     return h('div', 'li',
       h('div', 'li-head', name, h('span', 'data', value)),
-      bar(pct, ''));
+      bar(pct, ''), hrLine(t));
   }
   function renderSeed(list, rb) {
     const box = $('seed');

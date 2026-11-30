@@ -2,6 +2,7 @@
 //! names the spec section it implements in its header.
 
 pub mod demo;
+pub mod hr_guard;
 pub mod images;
 pub mod movies;
 pub mod notify;

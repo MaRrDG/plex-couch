@@ -131,8 +131,9 @@ const H_DUNE: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 const H_PAST: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
 const H_ANAT: &str = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
 const H_RATIO: &str = "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4";
+const H_LUPIN: &str = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5";
 
-/// The three demo torrents through the real title-map, summarize and sort functions, plus one
+/// The four demo torrents (one a Sonarr season the H&R guard flags) through the real title-map, summarize and sort functions, plus one
 /// of the ratio boost (marked like the status does).
 pub fn demo_torrents() -> Vec<Value> {
     let raw = [
@@ -142,6 +143,8 @@ pub fn demo_torrents() -> Vec<Value> {
                "state": "stalledUP", "progress": 1, "ratio": 1.37, "seeding_time": 30 * 3600}),
         json!({"hash": H_ANAT, "name": "Anatomy.of.a.Fall.2023.2160p.WEB.H265-GROUP",
                "state": "downloading", "progress": 0.62, "ratio": 0.0, "seeding_time": 0, "dlspeed": 18_400_000}),
+        json!({"hash": H_LUPIN, "name": "Lupin.S01.2160p.NF.WEB-DL.DDP5.1.HDR.H.265-GROUP", "category": "sonarr",
+               "state": "uploading", "progress": 1, "ratio": 0.08, "seeding_time": 19 * 3600}),
     ];
     let history = [json!({"downloadId": H_DUNE.to_uppercase(), "movieId": 2}),
                    json!({"downloadId": H_PAST.to_uppercase(), "movieId": 4})];
@@ -160,11 +163,45 @@ pub fn demo_torrents() -> Vec<Value> {
     list
 }
 
+/// The demo's H&R guard deadline for Lupin S01: in 5 days and 7 hours, whole minutes.
+pub fn demo_lupin_deadline(now: f64) -> i64 {
+    (now as i64).div_euclid(60) * 60 + 5 * 86_400 + 7 * 3600
+}
+
+/// The demo title the guard flags (the after-seed shutdown fakes its wait on it).
+pub const DEMO_AT_RISK: &str = "Lupin S01";
+/// Hours Lupin S01 still needs in the demo (49 h − its 19 h).
+pub const DEMO_NEED_HOURS: i64 = 30;
+
+/// The guard's fields on the demo list: only Lupin S01 is at risk.
+pub fn demo_hr(list: &mut [Value], now: f64) {
+    for t in list.iter_mut() {
+        let lupin = t.get("title").and_then(Value::as_str) == Some(DEMO_AT_RISK);
+        let fields = if lupin {
+            [
+                ("hr_deadline", json!(demo_lupin_deadline(now))),
+                ("hr_need_hours", json!(DEMO_NEED_HOURS)),
+                ("hr_at_risk", json!(true)),
+                ("hr_missed", json!(false)),
+            ]
+        } else {
+            crate::logic::hr_guard::eval_fields(None)
+        };
+        if let Some(o) = t.as_object_mut() {
+            for (k, v) in fields {
+                o.insert(k.into(), v);
+            }
+        }
+    }
+}
+
 /// `demo_status(app_name, power, settings)`; `played` = seconds into the
 /// demo movie; `ratio_boost` = the ratio boost view (with its fixed demo event).
 pub fn demo_status(app_name: &str, power: Value, settings: Value, played: i64, now: f64, ratio_boost: Value) -> Value {
-    let torrents = demo_torrents();
+    let mut torrents = demo_torrents();
+    demo_hr(&mut torrents, now);
     let warnings = hr_warnings(&torrents);
+    let risk = crate::logic::status::hr_risk(&torrents);
     json!({
         "app_name": app_name,
         "server_time": now,
@@ -196,6 +233,7 @@ pub fn demo_status(app_name: &str, power: Value, settings: Value, played: i64, n
         ],
         "torrents": torrents,
         "hr_warnings": warnings,
+        "hr_risk": risk,
         "ratio_boost": ratio_boost,
         "power": power,
         "settings": settings,
@@ -226,9 +264,14 @@ mod tests {
     fn demo_torrents_shape() {
         let t = demo_torrents();
         let titles: Vec<&str> = t.iter().map(|x| x["title"].as_str().unwrap()).collect();
-        assert_eq!(titles, ["Dune: Part Two", "Anatomy of a Fall", "Kyoufu.Collector.S01E07.1080p.WEB.H264-playWEB", "Past Lives"]);
-        assert_eq!((t[2]["ratio_boost"].clone(), t[2]["hours_left"].clone()), (json!(true), json!(31)));
+        assert_eq!(titles, ["Dune: Part Two", "Lupin S01", "Anatomy of a Fall", "Kyoufu.Collector.S01E07.1080p.WEB.H264-playWEB", "Past Lives"]);
+        assert_eq!((t[3]["ratio_boost"].clone(), t[3]["hours_left"].clone()), (json!(true), json!(31)));
         assert_eq!(t[0]["remaining"], json!("mai are nevoie de 36 h sau ratio 1"));
-        assert_eq!(hr_warnings(&t).len(), 1);
+        assert_eq!(hr_warnings(&t).len(), 2);
+        let mut t = t;
+        demo_hr(&mut t, 1_000_000.0);
+        assert_eq!((t[1]["hr_at_risk"].clone(), t[1]["hr_need_hours"].clone()), (json!(true), json!(30)));
+        assert_eq!(t[1]["hr_deadline"], json!(demo_lupin_deadline(1_000_000.0)));
+        assert!(t.iter().filter(|x| x["hr_at_risk"] == json!(true)).count() == 1);
     }
 }

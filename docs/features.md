@@ -15,7 +15,10 @@ TV conversion) and **PC** (seeding, disk, services, notifications, shut down).
   through Radarr's grab history and queue, else parsed from the release name), with a progress
   bar towards the hit & run rule (ratio 1.0 or 48 h of seeding) and "gata" once safe, or
   "gata, aștept să-l vezi" while the seed keeper ([jobs](jobs.md)) waits for you to watch it. The seeded
-  time comes from the seed keeper's own ledger once it knows the torrent.
+  time comes from the seed keeper's own ledger once it knows the torrent. A torrent the PC's usual
+  hours will not seed to 48 h within FileList's 7 days (the H&R deadline guard, see
+  [jobs](jobs.md)) gets "termen dum. 22:00 · risc" under its row, Acasă shows one line with how
+  many are at risk and the nearest deadline, and ntfy says so once a day.
 - **Waiting list** ("Urmează"): monitored Radarr movies without a file, with a human status
   (e.g. waiting for the digital release on a given date) or the download progress.
 - **Library**: Radarr movies as posters with size and whether a Romanian subtitle exists (Bazarr).
