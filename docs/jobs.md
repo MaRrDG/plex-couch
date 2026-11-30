@@ -96,6 +96,26 @@ still kept).
     hit & run rule only if every one of its files has a hard-link count of 1, i.e. no library
     copy shares it.
   - Any API error, unknown mapping, missing file or failed check keeps the torrent.
+  - **H&R deadline guard** (part of each tick, on by default, off with
+    `jobs.hr_guard.enabled: false`; no call of its own): the PC is on only a few hours a day,
+    so a torrent finished on a weekday evening can miss FileList's 48 h within 7 days. For
+    every completed FileList torrent in `radarr`, `sonarr` and the ratio boost's category:
+    deadline = qBittorrent `added_on` + 7 days (the real window can only be longer), need =
+    49 h minus the ledger's seconds (qBittorrent's `seeding_time` if the ledger does not know
+    it; 0 once ratio 1), expected = the hours the PC is on until the deadline by the weekly
+    `schedule` (local time; default Mon-Fri 18:00-23:30, Sat-Sun 10:00-24:00, today only from
+    now). **At risk** when need > expected × `safety` (0.85); **missed** when the deadline
+    passed with time still owed (only shown). At most one ntfy per torrent per local day
+    ("Seed FileList": "Lupin S01 mai are nevoie de 48 h de seed până duminică 22:00; în
+    programul obișnuit PC-ul mai stă ~54 h. Folosește „Oprește după seed” diseară."; several
+    at once: one message with the 3 nearest deadlines and "și încă N"), marked in
+    `state.local.json` (`hr_guard.notified`). An unreadable ledger, state file or a
+    qBittorrent error sends nothing. `/api/status` carries per torrent `hr_deadline` (unix),
+    `hr_need_hours`, `hr_at_risk`, `hr_missed` and `hr_risk` (`count`, `missed`, `worst`:
+    `title`, `deadline`, `need_hours`); the PC tab shows "termen dum. 22:00 · risc" under the
+    row and Acasă one line with the count and the nearest one. Each tick also feeds the
+    "Oprește după seed" wait ([features](features.md)): its stop rules are bounded by time,
+    never by the number of torrents.
 - **Library cleanup** (every 5 minutes, first run 4 minutes after start; **dry-run by
   default**: it only logs "library cleanup (dry-run): would delete ..." until
   `jobs.library_cleanup.dry_run` is `false`): deletes what you have watched from the library

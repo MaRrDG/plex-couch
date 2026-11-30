@@ -611,7 +611,8 @@ mod tests {
     #[tokio::test]
     async fn auth_and_csrf_required() {
         let (_app, base, tok, _plex, ntfy) = routes_case().await;
-        for path in ["/api/notify/test", "/api/power/after-movie", "/api/power/after-movie/cancel"] {
+        for path in ["/api/notify/test", "/api/power/after-movie", "/api/power/after-movie/cancel", "/api/power/after-seed",
+                     "/api/power/after-seed/cancel"] {
             assert_eq!(testutil::call(&base, "POST", path, None, true).await.0, 401, "{path}");
             assert_eq!(testutil::call(&base, "POST", path, Some(&tok), false).await.0, 403, "{path}");
         }
@@ -676,18 +677,38 @@ mod tests {
         assert!(app.actions.pending().is_none());
     }
 
+    // New: "Oprește după seed" over HTTP: no keeper data -> 409, then arm with a chip time, cancel.
+    #[tokio::test]
+    async fn after_seed_arm_and_cancel() {
+        use crate::logic::hr_guard::{HrInput, HrReport};
+        let (app, base, tok, _plex, _ntfy) = routes_case().await;
+        let r = testutil::call_json(&base, "POST", "/api/power/after-seed", Some(&tok), &json!({"until": "08:00"})).await;
+        assert_eq!(r.0, 409);
+        let now = crate::auth::session::now();
+        let lupin = HrInput { hash: "aa".into(), title: "Lupin S01".into(), added_on: now as i64 - 7 * 86_400 + 3600, seeded: 0.0, ratio: 0.0 };
+        *app.hr_report.lock().unwrap() = Some(HrReport { at: now, inputs: vec![lupin] });
+        let (code, body) = testutil::call_json(&base, "POST", "/api/power/after-seed", Some(&tok), &json!({"until": "08:00"})).await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!((body["power"]["after_seed"]["until"].clone(), body["power"]["after_movie"].clone()), (json!("08:00"), Value::Null));
+        let r = testutil::call(&base, "POST", "/api/power/after-seed/cancel", Some(&tok), true).await;
+        assert_eq!(r, (200, json!({"ok": true, "power": null})));
+        assert!(app.actions.pending().is_none());
+    }
+
     // py: test_notify.TestStaticUi.test_ui_texts
     #[test]
     fn ui_texts() {
         let html = include_str!("../../static/index.html");
         let js = include_str!("../../static/app.js");
-        for text in ["Oprește după film", "Nu mai opri", "Notificări", "Abonează-te în ntfy", "Copiază numele",
+        for text in ["Oprește după film", "Oprește după seed", "Cel târziu la", "Nu mai opri", "Notificări", "Abonează-te în ntfy", "Copiază numele",
                      "Trimite un test", "Pornește notificările cu plex-couch --setup-ntfy."] {
             assert!(html.contains(text), "{text}");
         }
         for text in ["PC-ul se oprește după film.", "Oprirea după film a fost anulată.",
                      "Notificarea de test a fost trimisă.", "Dacă îl oprești mai devreme, PC-ul rămâne pornit.",
-                     "/api/power/after-movie", "/api/power/after-movie/cancel", "/api/notify/test"] {
+                     "/api/power/after-movie", "/api/power/after-movie/cancel", "/api/notify/test",
+                     "/api/power/after-seed", "/api/power/after-seed/cancel", "Oprirea după seed a fost anulată.",
+                     "Se oprește după seed", "'06:00', '08:00', '10:00'", "let seedUntil = '06:00'", "· risc"] {
             assert!(js.contains(text), "{text}");
         }
         let rx = regex::Regex::new(r"plexcouch-[A-Za-z0-9_-]{20,}").unwrap();

@@ -12,6 +12,8 @@
 //!                   "libraries": [{"path": "D:\\Media\\Movies", "arr": "radarr", "section": 1},
 //!                                 {"path": "D:\\Media\\Seriale", "arr": "sonarr", "section": 2}]},
 //!   "seed_keeper": {"downloads_root": "D:\\Media\\Downloads"},
+//!   "hr_guard":    {"enabled": true, "schedule": {"weekday": ["18:00", "23:30"], "weekend": ["10:00", "24:00"]},
+//!                   "safety": 0.85, "stop": "06:00", "cap_hours": 12},
 //!   "library_cleanup": {"enabled": true, "dry_run": true, "grace_hours": 24},
 //!   "ratio_boost": {"enabled": false, "dry_run": true, "max_active": 3, "seed_hours": 48,
 //!                   "category": "ratio", "save_path": "", "indexer_id": null},

@@ -38,10 +38,18 @@
 //! hard-link count of 1 (no library copy shares it). Any other unknown mapping, API error,
 //! missing file, failed link query or link count > 1 keeps the torrent. Dry-run:
 //! the ledger is kept (it is the app's own file), deletions are only logged.
+//!
+//! ## H&R deadline guard (`logic::hr_guard`)
+//! After a successful tick, the completed FileList torrents of `radarr`, `sonarr` and the
+//! ratio boost's category (ledger seconds, `added_on`, ratio, short title) go to
+//! `app.hr_report` for the after-seed shutdown, and the ones at risk get at most one ntfy per
+//! torrent per local day (`state.local.json` `hr_guard.notified`). No extra call.
 
 use crate::app::AppState;
 use crate::jobs::common::{id_of, job_str, unbiased_secs, unix_now, Quiet};
 use crate::jobs::Stop;
+use crate::logic::hr_guard::{self, HrEval, HrInput, HrReport};
+use crate::logic::torrents::release_title;
 use crate::services::arr_jobs::Arr;
 use crate::services::plex_jobs::{path_key, PlexJobs};
 use crate::services::qbit_jobs::QbitJobs;
@@ -349,6 +357,10 @@ pub async fn tick(app: &AppState, k: &mut Keeper, now: f64, mono: f64) {
         }
     };
     let root = job_str(app, "seed_keeper", "downloads_root", "D:\\Media\\Downloads");
+    // The H&R guard looks at radarr, sonarr and the ratio boost's category.
+    let hr_on = hr_guard::settings(app).enabled;
+    let ratio_cat = crate::jobs::ratio_boost::settings(app).category.to_ascii_lowercase();
+    let mut hr_inputs = Vec::new();
     let mut ctx = Ctx::default();
     let mut present = HashSet::new();
     for t in &torrents {
@@ -449,12 +461,57 @@ pub async fn tick(app: &AppState, k: &mut Keeper, now: f64, mono: f64) {
         }
         entry.insert("watched".into(), watched.map(Value::Bool).unwrap_or(Value::Null));
         entry.insert("waiting_watch".into(), Value::Bool(waiting));
+        if hr_on && (cat == "radarr" || cat == "sonarr" || (!ratio_cat.is_empty() && cat == ratio_cat)) {
+            if let Some(added_on) = t.get("added_on").and_then(Value::as_i64).filter(|a| *a > 0) {
+                hr_inputs.push(HrInput { hash: hash.clone(), title: release_title(Some(&name)), added_on, seeded: secs, ratio });
+            }
+        }
         ledger.insert(hash, Value::Object(entry));
     }
     // Torrents removed from qBittorrent by hand age out of the ledger.
     ledger.retain(|h, e| present.contains(h) || now - e.get("last_tick").and_then(Value::as_f64).unwrap_or(0.0) < PRUNE_AFTER_SECONDS);
     save_ledger(&path, &ledger);
     publish(&path, infos_of(&ledger));
+    if hr_on {
+        hr_guard_tick(app, k, HrReport { at: now, inputs: hr_inputs }).await;
+    }
+}
+
+/// The H&R guard after a successful tick (`logic::hr_guard`): keep the inputs for the
+/// after-seed shutdown, then at most one ntfy per torrent per local day for the ones at risk.
+/// No call of its own besides that ntfy; a state file it cannot read sends nothing.
+async fn hr_guard_tick(app: &AppState, k: &mut Keeper, report: HrReport) {
+    let s = hr_guard::settings(app);
+    *app.hr_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
+    crate::logic::after_seed::on_keeper_report(app, &report, &s);
+    if !app.notifier.enabled() {
+        return;
+    }
+    let tz = hr_guard::SystemTz;
+    let now = report.at as i64;
+    let evals: Vec<HrEval> = report.inputs.iter().map(|i| hr_guard::evaluate(i, now, &s, &tz, false)).collect();
+    if !evals.iter().any(|e| e.at_risk) {
+        return;
+    }
+    let state = match app.state_file.try_load() {
+        Ok(st) => {
+            k.quiet.clear("hr-state");
+            st
+        }
+        Err(t) => {
+            k.quiet.warn("hr-state", format!("H&R guard: the state file is unreadable ({t}), no notification"));
+            return;
+        }
+    };
+    let notified = state.get("hr_guard").and_then(|v| v.get("notified")).and_then(Value::as_object).cloned().unwrap_or_default();
+    let Some((msg, marks)) = hr_guard::notify_plan(&evals, &notified, now, &tz) else { return };
+    let fresh = marks.len();
+    log_info!("H&R guard: {fresh} torrent(s) may miss the FileList 48 h, notifying");
+    if app.notifier.send("Seed FileList", &msg, None, None, crate::services::ntfy::TIMEOUT).await {
+        let mut changes = Map::new();
+        changes.insert("hr_guard".into(), json!({"notified": marks}));
+        app.state_file.update(changes);
+    }
 }
 
 
@@ -1222,6 +1279,75 @@ mod tests {
         let (f, _a) = unmapped_tick(true, links(Some(1), Some(1)), hist(json!([])), empty_queue()).await;
         assert!(f.mutations().is_empty());
         assert!(crate::log::captured().iter().any(|l| l.contains("dry-run: would delete torrent 'Dune.2021.2160p'") && l.contains("no library copy (link count 1)")));
+    }
+
+    /// The tick hands the H&R guard its inputs: ledger seconds, `added_on`, the short title;
+    /// only radarr / sonarr / ratio; nothing when qBittorrent fails (the old report stays).
+    #[tokio::test]
+    async fn guard_inputs_from_the_tick() {
+        let w = world();
+        w.torrent.lock().unwrap()["added_on"] = json!(5_000);
+        let (_f, a, w, mut k) = setup(w, true).await;
+        at(&a, &mut k, 10_000.0).await;
+        let r = a.hr_report.lock().unwrap().clone().unwrap();
+        assert_eq!(r.at, 10_000.0);
+        assert_eq!(r.inputs, vec![HrInput { hash: H.into(), title: "Dune (2021)".into(), added_on: 5_000, seeded: 1000.0, ratio: 0.1 }]);
+        // The ratio boost's category counts too; any other does not.
+        *w.torrent.lock().unwrap() = json!({"hash": H, "name": "X.S01E01.1080p.WEB-GRP", "category": "ratio", "state": "uploading",
+                                             "progress": 1.0, "ratio": 0.3, "seeding_time": 50, "added_on": 6_000});
+        at(&a, &mut k, 10_300.0).await;
+        let r = a.hr_report.lock().unwrap().clone().unwrap();
+        assert_eq!((r.inputs.len(), r.inputs[0].title.as_str()), (1, "X S01E01"));
+        w.torrent.lock().unwrap()["category"] = json!("tv");
+        at(&a, &mut k, 10_600.0).await;
+        assert!(a.hr_report.lock().unwrap().as_ref().unwrap().inputs.is_empty());
+        // Off in the config: nothing is published.
+        let w2 = Arc::new(world());
+        let f2 = serve(w2).await;
+        let (a2, _d) = app(&f2.base, true, json!({"jobs": {"hr_guard": {"enabled": false}}}));
+        let mut k2 = Keeper::new(&a2);
+        at(&a2, &mut k2, 1.0).await;
+        assert!(a2.hr_report.lock().unwrap().is_none());
+    }
+
+    /// A torrent at risk sends one "Seed FileList" ntfy and marks it for the local day.
+    #[tokio::test]
+    async fn guard_notifies_once_a_day() {
+        let w = world();
+        let now = crate::jobs::common::unix_now();
+        w.torrent.lock().unwrap()["added_on"] = json!(now as i64 - 3600);
+        w.torrent.lock().unwrap()["seeding_time"] = json!(60);
+        let w = Arc::new(w);
+        let f = fake({
+            let w = w.clone();
+            move |r: &Req| {
+                if r.path == "/" {
+                    return ok(json!({"id": "x"}));
+                }
+                if r.path == "/api/v2/torrents/info" {
+                    return ok(json!([w.torrent.lock().unwrap().clone()]));
+                }
+                if r.path.starts_with("/api/v2/torrents/trackers") {
+                    return ok(json!([{"url": "https://reactor.filelist.io/x/announce", "status": 2}]));
+                }
+                status(500) // Radarr etc.: unknown mapping, kept
+            }
+        })
+        .await;
+        // The PC is never on: every torrent with time owed is at risk.
+        let cfg = json!({"jobs": {"hr_guard": {"schedule": {"weekday": ["00:00", "00:00"], "weekend": ["00:00", "00:00"]}}}});
+        let (a, _d) = app(&f.base, true, cfg);
+        let mut k = Keeper::new(&a);
+        at(&a, &mut k, now).await;
+        let sent: Vec<Req> = f.find("POST", "/").into_iter().filter(|r| r.path == "/").collect();
+        assert_eq!(sent.len(), 1);
+        let body: Value = serde_json::from_str(&sent[0].body).unwrap();
+        assert_eq!(body["title"], json!("Seed FileList"));
+        assert!(body["message"].as_str().unwrap().starts_with("Dune (2021) mai are nevoie de 49\u{a0}h de seed până "), "{body}");
+        let st = a.state_file.load();
+        assert_eq!(st["hr_guard"]["notified"][H], json!(hr_guard::local_date(&hr_guard::SystemTz, now as i64)));
+        at(&a, &mut k, now + 300.0).await;
+        assert_eq!(f.find("POST", "/").iter().filter(|r| r.path == "/").count(), 1, "once per torrent per day");
     }
 
     #[test]

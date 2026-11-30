@@ -61,6 +61,25 @@ fn keep_display_on() {
     unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED) };
 }
 
+/// Resets Windows' idle sleep timer once (`ES_SYSTEM_REQUIRED`, not continuous, displays
+/// untouched): the after-seed wait calls it on every Plex poll while armed, so it lapses on
+/// its own within the sleep timeout once disarmed. Nothing in dry-run.
+pub fn keep_system_awake(dry_run: bool) {
+    if !dry_run {
+        system_required();
+    }
+}
+
+#[cfg(windows)]
+fn system_required() {
+    use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_SYSTEM_REQUIRED};
+    // SAFETY: flag-only call.
+    unsafe { SetThreadExecutionState(ES_SYSTEM_REQUIRED) };
+}
+
+#[cfg(not(windows))]
+fn system_required() {}
+
 #[cfg(not(windows))]
 fn post_monitor_off() -> bool {
     false

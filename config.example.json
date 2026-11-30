@@ -79,6 +79,13 @@
     "season_guard": {
       "enabled": true
     },
+    "hr_guard": {
+      "enabled": true,
+      "schedule": {"weekday": ["18:00", "23:30"], "weekend": ["10:00", "24:00"]},
+      "safety": 0.85,
+      "stop": "06:00",
+      "cap_hours": 12
+    },
     "convert": {
       "ffmpeg_bin": "",
       "tmp_dir": "D:\\Media\\Downloads\\.reencode",

@@ -176,14 +176,19 @@ pub fn public_after_movie(state: Option<&AfterMovie>) -> Value {
     }
 }
 
-/// `power_status()`: null, or the pending countdown (`kind`, `at`) plus `after_movie`.
+/// `power_status()`: null, or the pending countdown (`kind`, `at`) plus `after_movie` and
+/// `after_seed`.
 pub fn power_status(app: &AppState) -> Value {
     let pending = app.actions.pending();
     let after = {
         let g = app.after_movie.lock().unwrap_or_else(|e| e.into_inner());
         public_after_movie(g.as_ref())
     };
-    if pending.is_none() && after.is_null() {
+    let seed = {
+        let g = app.after_seed.lock().unwrap_or_else(|e| e.into_inner());
+        crate::logic::after_seed::public(g.as_ref())
+    };
+    if pending.is_none() && after.is_null() && seed.is_null() {
         return Value::Null;
     }
     let mut out = match pending {
@@ -191,7 +196,29 @@ pub fn power_status(app: &AppState) -> Value {
         None => json!({}),
     };
     out["after_movie"] = after;
+    out["after_seed"] = seed;
     out
+}
+
+/// Arm "after the movie" and disarm "after seed", atomically (both locks, in the fixed
+/// order `after_movie` then `after_seed`, so two arms at once never leave both armed).
+pub fn install_after_movie(app: &AppState, st: AfterMovie) {
+    let mut m = app.after_movie.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = app.after_seed.lock().unwrap_or_else(|e| e.into_inner());
+    if s.take().is_some() {
+        log_info!("after-seed shutdown disarmed (after-movie armed instead)");
+    }
+    *m = Some(st);
+}
+
+/// Arm "after seed" and disarm "after the movie" (same lock order as above).
+pub fn install_after_seed(app: &AppState, st: crate::logic::after_seed::AfterSeed) {
+    let mut m = app.after_movie.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = app.after_seed.lock().unwrap_or_else(|e| e.into_inner());
+    if m.take().is_some() {
+        log_info!("after-movie shutdown disarmed (after-seed armed instead)");
+    }
+    *s = Some(st);
 }
 
 /// Plex sessions now (demo: the fake TV session).
@@ -214,7 +241,7 @@ pub async fn arm_after_movie(app: &Arc<AppState>) -> (u16, Value) {
     let Some(state) = after_movie_arm(&sessions, &app.own_ips(), crate::auth::session::now()) else {
         return (409, json!({"error": "Nu rulează nimic pe TV acum."}));
     };
-    *app.after_movie.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+    install_after_movie(app, state);
     log_info!("after-movie shutdown armed");
     (200, json!({"ok": true, "power": power_status(app)}))
 }
@@ -276,6 +303,8 @@ pub fn auto_monitor_tick(
         Ok(s) => s,
         Err(e) => {
             log_debug!("auto-monitor poll failed: {}", e.type_name());
+            // The after-seed stop rules are time bounds: they run without Plex too.
+            crate::logic::after_seed::after_seed_poll(app, None, now);
             return false;
         }
     };
@@ -285,6 +314,7 @@ pub fn auto_monitor_tick(
     st.handled = handled;
     st.primed = true;
     after_movie_poll(app, &sessions, now);
+    crate::logic::after_seed::after_seed_poll(app, Some(&sessions), now);
     if trigger {
         crate::system::monitors::monitors_off(app.dry_run, "auto: film pornit pe TV");
     }
@@ -599,9 +629,9 @@ mod tests {
         let (app, _plex, _ntfy) = app_case().await;
         assert_eq!(power_status(&app), Value::Null);
         let p = app.actions.power("shutdown").unwrap();
-        assert_eq!(power_status(&app), json!({"kind": "shutdown", "at": p.at, "after_movie": null}));
+        assert_eq!(power_status(&app), json!({"kind": "shutdown", "at": p.at, "after_movie": null, "after_seed": null}));
         let keys: Vec<String> = power_status(&app).as_object().unwrap().keys().cloned().collect();
-        assert_eq!(keys, ["kind", "at", "after_movie"]);
+        assert_eq!(keys, ["kind", "at", "after_movie", "after_seed"]);
         app.actions.cancel_power();
     }
 

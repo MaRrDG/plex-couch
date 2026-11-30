@@ -1,7 +1,9 @@
 //! App logic on top of the services. Pure functions are kept testable; each module
 //! names the spec section it implements in its header.
 
+pub mod after_seed;
 pub mod demo;
+pub mod hr_guard;
 pub mod images;
 pub mod movies;
 pub mod notify;

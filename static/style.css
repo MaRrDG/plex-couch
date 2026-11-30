@@ -519,6 +519,7 @@ a { color: inherit; }
   font-variant-numeric: tabular-nums;
 }
 .choice[aria-checked="true"] { background: var(--accent); color: var(--on-accent); }
+.choices-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .choice:disabled { opacity: 0.45; }
 
 /* ---------- Stepper (the Seriale action bar) ---------- */
