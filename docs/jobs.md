@@ -104,7 +104,8 @@ still kept).
     49 h minus the ledger's seconds (qBittorrent's `seeding_time` if the ledger does not know
     it; 0 once ratio 1), expected = the hours the PC is on until the deadline by the weekly
     `schedule` (local time; default Mon-Fri 18:00-23:30, Sat-Sun 10:00-24:00, today only from
-    now). **At risk** when need > expected × `safety` (0.85); **missed** when the deadline
+    now). **At risk** when expected − need < `margin_hours` (3): skipping one usual evening would
+    miss it (a fresh torrent has ~6.5 h to spare in a default week); **missed** when the deadline
     passed with time still owed (only shown). At most one ntfy per torrent per local day
     ("Seed FileList": "Lupin S01 mai are nevoie de 48 h de seed până duminică 22:00; în
     programul obișnuit PC-ul mai stă ~54 h. Folosește „Oprește după seed” diseară."; several

@@ -11,7 +11,9 @@
 //!   `seeding_time`), 0 once ratio ≥ 1;
 //! - `expected` = the seconds the PC will be on from now until the deadline according to a
 //!   weekly schedule (`jobs.hr_guard.schedule`, local time);
-//! - **at risk** = need > 0 and need > expected × safety (0.85);
+//! - **at risk** = need > 0 and expected − need < margin (3 h): fewer than 3 spare hours, so
+//!   skipping one usual evening would miss the deadline. A fresh torrent is not at risk: a
+//!   week of the default schedule (55.5 h) covers 49 h with ~6.5 h to spare;
 //! - **missed** = past the deadline with need > 0 (reported only).
 //!
 //! Everything here is O(torrents × days ≤ 8) and makes no call of its own. Local time comes
@@ -28,7 +30,8 @@ pub const WINDOW_SECONDS: i64 = 7 * 86_400;
 /// 48 h plus an hour of margin (the seed keeper's figure).
 pub const NEED_SECONDS: f64 = crate::jobs::seed_keeper::HR_SECONDS;
 pub const HR_RATIO: f64 = 1.0;
-pub const DEFAULT_SAFETY: f64 = 0.85;
+/// Spare hours below which a torrent is at risk (about half a weekday evening).
+pub const DEFAULT_MARGIN_HOURS: f64 = 3.0;
 /// The default hard stop of "Oprește după seed".
 pub const DEFAULT_STOP: &str = "06:00";
 /// The absolute cap of "Oprește după seed"; the config may only lower it.
@@ -266,7 +269,8 @@ pub fn expected_secs(sched: &Schedule, tz: &dyn LocalTz, from: i64, to: i64, ski
 pub struct Settings {
     pub enabled: bool,
     pub schedule: Schedule,
-    pub safety: f64,
+    /// At risk when the scheduled hours left exceed the need by less than this (seconds).
+    pub margin_secs: f64,
     /// The default hard stop of "Oprește după seed", minutes after midnight.
     pub stop: i64,
     /// The after-seed cap in seconds (at most 12 h).
@@ -275,7 +279,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { enabled: true, schedule: Schedule::default(), safety: DEFAULT_SAFETY, stop: 6 * 60, cap_secs: MAX_CAP_HOURS * 3600.0 }
+        Settings { enabled: true, schedule: Schedule::default(), margin_secs: DEFAULT_MARGIN_HOURS * 3600.0, stop: 6 * 60, cap_secs: MAX_CAP_HOURS * 3600.0 }
     }
 }
 
@@ -300,8 +304,8 @@ pub fn settings_from(get: &dyn Fn(&str) -> Option<Value>) -> Settings {
     Settings {
         enabled: get("enabled").and_then(|v| v.as_bool()).unwrap_or(d.enabled),
         schedule,
-        // A safety factor above 1 would flag less than the schedule covers; below 0.1 is silly.
-        safety: num("safety").map_or(d.safety, |x| x.clamp(0.1, 1.0)),
+        // 0 flags only what the schedule cannot cover at all; a day of margin is plenty.
+        margin_secs: num("margin_hours").map_or(d.margin_secs, |h| h.clamp(0.0, 24.0) * 3600.0),
         stop: get("stop").and_then(|v| v.as_str().and_then(parse_hm)).filter(|m| *m < 24 * 60).unwrap_or(d.stop),
         cap_secs: num("cap_hours").map_or(d.cap_secs, |h| h.clamp(1.0, MAX_CAP_HOURS) * 3600.0),
     }
@@ -364,7 +368,7 @@ pub fn evaluate(i: &HrInput, now: i64, s: &Settings, tz: &dyn LocalTz, skip_curr
         seeded: i.seeded,
         need,
         expected,
-        at_risk: !missed && need > 0.0 && need > expected * s.safety,
+        at_risk: !missed && need > 0.0 && expected - need < s.margin_secs,
         missed,
     }
 }
@@ -623,19 +627,45 @@ pub mod tests {
         assert!((e.need / 3600.0 - 47.6).abs() < 1e-9);
         // Mon-Fri 5 × 5.5 h + Saturday 14 h + Sunday 10:00-22:00 12 h = 53.5 h.
         assert_eq!(e.expected / 3600.0, 53.5);
-        // 47.6 > 53.5 × 0.85 = 45.475: at risk.
-        assert!(e.at_risk && !e.missed);
+        // 5.9 h to spare: fine on the usual evenings, not at risk (the 0.85 factor used to
+        // flag every freshly downloaded torrent).
+        assert!(!e.at_risk && !e.missed);
         assert_eq!(need_hours(e.need), 48);
+        // Monday evening skipped: on Tuesday 01:30 only 48 h are left for 47.6 h: at risk.
+        let tue = at(2026, 12, 1, 1, 30);
+        let e = evaluate(&lupin, tue, &s, &EET, false);
+        assert_eq!(e.expected / 3600.0, 48.0);
+        assert!(e.at_risk && !e.missed);
         assert_eq!(
-            risk_message(&[&e], now, &EET),
-            "Lupin S01 mai are nevoie de 48\u{a0}h de seed până duminică 22:00; în programul obișnuit PC-ul mai stă ~54\u{a0}h. \
+            risk_message(&[&e], tue, &EET),
+            "Lupin S01 mai are nevoie de 48\u{a0}h de seed până duminică 22:00; în programul obișnuit PC-ul mai stă ~48\u{a0}h. \
              Folosește „Oprește după seed” diseară."
         );
-        // With ~2.1 h more seeded tonight it is caught up (need 45.475 h or less).
-        let later = inp("aa", "Lupin S01", lupin.added_on, 3.53, 0.1);
-        assert!(!evaluate(&later, at(2026, 11, 30, 3, 40), &s, &EET, true).at_risk);
-        let not_yet = inp("aa", "Lupin S01", lupin.added_on, 3.5, 0.1);
-        assert!(evaluate(&not_yet, at(2026, 11, 30, 3, 38), &s, &EET, true).at_risk);
+        // 3 h to spare again (need 45 h or less) and it is caught up.
+        let later = inp("aa", "Lupin S01", lupin.added_on, 4.01, 0.1);
+        assert!(!evaluate(&later, at(2026, 12, 1, 4, 10), &s, &EET, true).at_risk);
+        let not_yet = inp("aa", "Lupin S01", lupin.added_on, 3.99, 0.1);
+        assert!(evaluate(&not_yet, at(2026, 12, 1, 4, 8), &s, &EET, true).at_risk);
+    }
+
+    /// The bug the owner saw: ratio torrents added Monday morning were "at risk" at once.
+    #[test]
+    fn fresh_torrents_are_not_at_risk() {
+        let s = Settings::default();
+        // Real numbers, Monday 2026-11-30 12:40: Marshals S02E08 added 10:42 (1.9 h seeded),
+        // The Boy Who Stole Billions S01 added 12:24 (0.3 h).
+        let now = at(2026, 11, 30, 12, 40);
+        for (added, seeded) in [(at(2026, 11, 30, 10, 42), 1.9), (at(2026, 11, 30, 12, 24), 0.3)] {
+            let e = evaluate(&inp("m", "M", added, seeded, 0.05), now, &s, &EET, false);
+            assert_eq!(e.expected / 3600.0, 55.5);
+            assert!(!e.at_risk, "{} h to spare", (e.expected - e.need) / 3600.0);
+        }
+        // Whenever in the week a torrent lands, a full week of evenings covers it.
+        for h in 0..(7 * 24) {
+            let added = at(2026, 11, 30, 0, 0) + h * 3600;
+            let e = evaluate(&inp("m", "M", added, 0.0, 0.0), added, &s, &EET, false);
+            assert!(!e.at_risk, "added {h} h after Monday 00:00");
+        }
     }
 
     #[test]
@@ -651,7 +681,7 @@ pub mod tests {
         // Added on Friday 00:00: plenty of evenings and a weekend before Friday 00:00 next week.
         let e = evaluate(&inp("a", "A", at(2026, 11, 27, 0, 0), 10.0, 0.0), at(2026, 11, 27, 0, 1), &s, &EET, false);
         assert_eq!(e.expected / 3600.0, 5.5 + 14.0 + 14.0 + 4.0 * 5.5);
-        assert!(!e.at_risk, "39 h needed, 55.5 h expected × 0.85 = 47.2 h");
+        assert!(!e.at_risk, "39 h needed, 55.5 h expected: 16.5 h to spare");
         // Past the deadline with time owed: missed, not at risk (nothing to do).
         let e = evaluate(&inp("a", "A", at(2026, 11, 20, 0, 0), 10.0, 0.0), now, &s, &EET, false);
         assert!(e.missed && !e.at_risk);
@@ -669,11 +699,13 @@ pub mod tests {
     fn settings_parse_and_clamp() {
         let d = settings_from(&|_| None);
         assert_eq!(d, Settings::default());
-        assert_eq!((d.stop, d.cap_secs, d.safety, d.enabled), (360, 12.0 * 3600.0, 0.85, true));
-        let cfg = json!({"enabled": false, "safety": 3.0, "cap_hours": 40, "stop": "08:00",
+        assert_eq!((d.stop, d.cap_secs, d.margin_secs, d.enabled), (360, 12.0 * 3600.0, 3.0 * 3600.0, true));
+        let cfg = json!({"enabled": false, "margin_hours": 40, "cap_hours": 40, "stop": "08:00",
                          "schedule": {"weekday": ["19:00", "23:00"], "weekend": ["00:00", "00:00"]}});
         let s = settings_from(&|k| cfg.get(k).cloned());
-        assert_eq!((s.enabled, s.safety, s.cap_secs, s.stop), (false, 1.0, 12.0 * 3600.0, 480));
+        assert_eq!((s.enabled, s.margin_secs, s.cap_secs, s.stop), (false, 24.0 * 3600.0, 12.0 * 3600.0, 480));
+        let neg = json!({"margin_hours": -2, "safety": 0.85});
+        assert_eq!(settings_from(&|k| neg.get(k).cloned()).margin_secs, 0.0, "the old `safety` key is ignored");
         assert_eq!(s.schedule.weekday, Some(Window { start: 19 * 60, end: 23 * 60 }));
         assert_eq!(s.schedule.weekend, None, "an empty window means off");
         let bad = json!({"stop": "24:00", "cap_hours": "x", "schedule": {"weekday": ["xx", "23:00"]}});
@@ -704,7 +736,8 @@ pub mod tests {
     #[test]
     fn notify_once_per_torrent_per_day() {
         let s = Settings::default();
-        let now = at(2026, 11, 30, 1, 30);
+        // Tuesday 01:30, Monday evening skipped: Lupin is at risk.
+        let now = at(2026, 12, 1, 1, 30);
         let added = at(2026, 11, 29, 22, 0);
         let evals: Vec<HrEval> = [inp("aa", "Lupin S01", added, 1.4, 0.0), inp("bb", "Safe", added, 49.0, 0.0)]
             .iter()
@@ -712,12 +745,12 @@ pub mod tests {
             .collect();
         let (msg, map) = notify_plan(&evals, &Map::new(), now, &EET).unwrap();
         assert!(msg.starts_with("Lupin S01 mai are nevoie de 48"));
-        assert_eq!(Value::Object(map.clone()), json!({"aa": "2026-11-30"}));
+        assert_eq!(Value::Object(map.clone()), json!({"aa": "2026-12-01"}));
         // Same day: nothing more.
         assert!(notify_plan(&evals, &map, now + 3 * 3600, &EET).is_none());
         // Next day: again, and yesterday's markers are dropped.
-        let (_, map2) = notify_plan(&evals, &map, at(2026, 12, 1, 19, 0), &EET).unwrap();
-        assert_eq!(Value::Object(map2), json!({"aa": "2026-12-01"}));
+        let (_, map2) = notify_plan(&evals, &map, at(2026, 12, 2, 19, 0), &EET).unwrap();
+        assert_eq!(Value::Object(map2), json!({"aa": "2026-12-02"}));
         // Nothing at risk: nothing.
         assert!(notify_plan(&evals[1..], &Map::new(), now, &EET).is_none());
     }
@@ -730,8 +763,9 @@ pub mod tests {
         let now = at(2026, 11, 30, 1, 30);
         let mut inputs = Vec::new();
         for n in 0..30 {
-            // 7 just-finished ones (at risk), the rest well seeded or by ratio.
-            let (seeded, ratio) = if n < 7 { (1.0 + n as f64 * 0.1, 0.0) } else if n % 2 == 0 { (49.5, 0.3) } else { (2.0, 1.4) };
+            // 7 that have barely seeded since Sunday 20:00 (at risk: 51.5 h left for ~49 h),
+            // the rest well seeded or by ratio.
+            let (seeded, ratio) = if n < 7 { (n as f64 * 0.05, 0.0) } else if n % 2 == 0 { (49.5, 0.3) } else { (2.0, 1.4) };
             inputs.push(inp(&format!("{n:02}"), &format!("T{n:02}"), at(2026, 11, 29, 20, 0) + n as i64 * 60, seeded, ratio));
         }
         let evals: Vec<HrEval> = inputs.iter().map(|i| evaluate(i, now, &s, &EET, false)).collect();
@@ -740,7 +774,7 @@ pub mod tests {
         assert_eq!(map.len(), 7);
         let lines: Vec<&str> = msg.lines().collect();
         assert_eq!(lines[0], "7 torente FileList nu prind seed-ul la timp:");
-        assert!(lines[1].starts_with("• T00: mai are 48\u{a0}h, până duminică 20:00"), "{}", lines[1]);
+        assert!(lines[1].starts_with("• T00: mai are 49\u{a0}h, până duminică 20:00"), "{}", lines[1]);
         assert!(lines[2].starts_with("• T01:") && lines[3].starts_with("• T02:"));
         assert_eq!(lines[4], "și încă 4.");
         assert_eq!(lines[5], "Folosește „Oprește după seed” diseară.");

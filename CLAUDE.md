@@ -64,7 +64,10 @@ Details on how each job works are in `docs/`; this file is the short list of wha
   - During a global FileList event (freeleech or double upload), the owner turns on event mode
     in the app. It allows up to `event_max_active` (7) and ends by itself.
 - The H&R guard (seed keeper tick, `jobs.hr_guard`) flags torrents the usual PC hours cannot seed
-  to 49 h within 7 days of `added_on`; "Oprește după seed" keeps the PC on for them only until
+  to 49 h within 7 days of `added_on` with 3 h to spare (`margin_hours`: skipping one evening
+  would miss it). A week of the usual evenings is ~55.5 h, so a fresh torrent must never show
+  as at risk; do not go back to a ratio like 0.85, which flagged every new download.
+  "Oprește după seed" keeps the PC on for them only until
   caught up, the stop time (06:00 default), 12 h max, 30 min without qBittorrent or 60 min
   without progress. Never add a keep-on rule without such a time bound.
 - Global events do not show up in Prowlarr's per-release flags. Do not scrape filelist.io and

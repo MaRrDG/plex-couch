@@ -398,14 +398,14 @@ mod tests {
     }
 
     fn lupin(seeded_h: f64) -> HrInput {
-        HrInput { hash: "aa".into(), title: "Lupin S01".into(), added_on: at(2026, 11, 29, 22, 0), seeded: seeded_h * H, ratio: 0.05 }
+        HrInput { hash: "aa".into(), title: "Lupin S01".into(), added_on: at(2026, 11, 29, 17, 0), seeded: seeded_h * H, ratio: 0.05 }
     }
 
     fn report(t: i64, inputs: Vec<HrInput>) -> HrReport {
         HrReport { at: t as f64, inputs }
     }
 
-    /// Armed Monday 2026-11-30 01:30 for Lupin S01 (1.4 h seeded), hard stop 06:00.
+    /// Armed Monday 2026-11-30 01:30 for Lupin S01 (1.4 h seeded, due Sunday 17:00), hard stop 06:00.
     fn armed() -> (AfterSeed, f64) {
         let now = at(2026, 11, 30, 1, 30) as f64;
         let r = report(at(2026, 11, 30, 1, 28), vec![lupin(1.4)]);
@@ -422,9 +422,9 @@ mod tests {
         assert_eq!(st.stop_at, at(2026, 11, 30, 6, 0) as f64);
         assert_eq!(st.cap_at, now + 12.0 * H);
         assert_eq!(st.tracked.len(), 1);
-        assert_eq!(st.tracked["aa"].deadline, at(2026, 12, 6, 22, 0));
+        assert_eq!(st.tracked["aa"].deadline, at(2026, 12, 6, 17, 0));
         assert_eq!(public(Some(&st)), json!({"armed": true, "until": "06:00", "stop_at": at(2026, 11, 30, 6, 0),
-            "since": now as i64, "count": 1, "torrents": [{"title": "Lupin S01", "need_hours": 48, "deadline": at(2026, 12, 6, 22, 0)}]}));
+            "since": now as i64, "count": 1, "torrents": [{"title": "Lupin S01", "need_hours": 48, "deadline": at(2026, 12, 6, 17, 0)}]}));
         assert_eq!(check(&st, now), None);
         // Errors: no report, a stale one, nothing at risk.
         assert_eq!(arm(None, now, 360, "06:00", &s(), &EET), Err(ArmError::NoData));
@@ -434,7 +434,8 @@ mod tests {
         assert_eq!(arm(Some(&fine), now, 360, "06:00", &s(), &EET), Err(ArmError::NothingAtRisk));
     }
 
-    /// Lupin S01 with the real numbers: caught up after ~2.1 h more (03:40), well before 06:00.
+    /// Lupin S01 due Sunday 17:00 (48.5 h of evenings left for 47.6 h): 3 h to spare again
+    /// after ~2.1 h more (03:40), well before 06:00.
     #[test]
     fn stop_when_all_caught_up() {
         let (mut st, now) = armed();
@@ -574,7 +575,7 @@ mod tests {
             (0..30)
                 .map(|i| {
                     let (seeded, ratio) = if i < 7 { (1.0 + extra_h, 0.0) } else { (49.5, 0.2) };
-                    HrInput { hash: format!("{i:02}"), title: format!("T{i:02}"), added_on: at(2026, 11, 29, 20, 0) + i as i64 * 60, seeded: seeded * H, ratio }
+                    HrInput { hash: format!("{i:02}"), title: format!("T{i:02}"), added_on: at(2026, 11, 29, 17, 0) + i as i64 * 60, seeded: seeded * H, ratio }
                 })
                 .take(n)
                 .collect()
