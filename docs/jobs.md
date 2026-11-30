@@ -113,7 +113,9 @@ still kept).
     qBittorrent error sends nothing. `/api/status` carries per torrent `hr_deadline` (unix),
     `hr_need_hours`, `hr_at_risk`, `hr_missed` and `hr_risk` (`count`, `missed`, `worst`:
     `title`, `deadline`, `need_hours`); the PC tab shows "termen dum. 22:00 · risc" under the
-    row and Acasă one line with the count and the nearest one.
+    row and Acasă one line with the count and the nearest one. Each tick also feeds the
+    "Oprește după seed" wait ([features](features.md)): its stop rules are bounded by time,
+    never by the number of torrents.
 - **Library cleanup** (every 5 minutes, first run 4 minutes after start; **dry-run by
   default**: it only logs "library cleanup (dry-run): would delete ..." until
   `jobs.library_cleanup.dry_run` is `false`): deletes what you have watched from the library

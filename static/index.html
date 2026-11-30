@@ -74,6 +74,11 @@
         <button type="button" class="btn btn-plain btn-on-surface" id="after-movie-cancel">Nu mai opri</button>
       </section>
 
+      <section class="banner" id="after-seed" role="status" hidden>
+        <p class="body-strong" id="after-seed-text"></p>
+        <button type="button" class="btn btn-plain btn-on-surface" id="after-seed-cancel">Anulează</button>
+      </section>
+
       <!-- Acasă -->
       <section class="view" id="view-acasa" data-view="acasa" aria-labelledby="t-acasa">
         <h1 class="title-screen" id="t-acasa">Acasă</h1>
@@ -228,6 +233,13 @@
       <button type="button" class="btn btn-plain btn-on-surface" id="sheet-after"
               aria-describedby="sheet-after-meta">Oprește după film</button>
       <p class="meta muted" id="sheet-after-meta"></p>
+    </div>
+    <div class="sheet-option" id="sheet-seed-wrap" hidden>
+      <button type="button" class="btn btn-plain btn-on-surface" id="sheet-seed"
+              aria-describedby="sheet-seed-meta">Oprește după seed</button>
+      <p class="meta muted" id="sheet-seed-meta"></p>
+      <p class="meta" id="sheet-seed-label">Cel târziu la</p>
+      <div class="choices choices-3" id="sheet-seed-times" role="radiogroup" aria-labelledby="sheet-seed-label"></div>
     </div>
     <button type="button" class="btn btn-plain btn-on-surface" id="sheet-cancel">Anulează</button>
   </div>

@@ -331,6 +331,17 @@ async fn app_post(r: &mut Req, ctx: &ConnCtx, rc: &mut ReqCtx) -> Option<Respons
             let power = crate::logic::power::cancel_after_movie(app);
             json(rc, 200, &json!({"ok": true, "power": power}), &[])
         }
+        "/api/power/after-seed" => {
+            let until = body.get("until").and_then(Value::as_str).unwrap_or("default");
+            log_info!("action power/after-seed until {} from {ip}", if crate::logic::hr_guard::parse_hm(until).is_some() { until } else { "default" });
+            let (code, out) = crate::logic::after_seed::arm_after_seed(app, &body);
+            json(rc, code, &out, &[])
+        }
+        "/api/power/after-seed/cancel" => {
+            log_info!("action power/after-seed/cancel from {ip}");
+            let power = crate::logic::after_seed::cancel_after_seed(app);
+            json(rc, 200, &json!({"ok": true, "power": power}), &[])
+        }
         "/api/notify/test" => {
             log_info!("action notify/test from {ip}");
             let (code, out) = crate::logic::notify::send_test_notification(app).await;

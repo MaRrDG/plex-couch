@@ -483,6 +483,7 @@ pub async fn tick(app: &AppState, k: &mut Keeper, now: f64, mono: f64) {
 async fn hr_guard_tick(app: &AppState, k: &mut Keeper, report: HrReport) {
     let s = hr_guard::settings(app);
     *app.hr_report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
+    crate::logic::after_seed::on_keeper_report(app, &report, &s);
     if !app.notifier.enabled() {
         return;
     }

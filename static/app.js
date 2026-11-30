@@ -22,6 +22,8 @@
   let clockOffset = 0;
   let pendingPower = null;
   let afterMovie = null;
+  let afterSeed = null;
+  let seedUntil = '06:00'; // the after-seed hard stop chosen in the sheet (06:00 by default)
   let countdownTimer = null;
   let segment = 'lib';
   let convertBusy = false;
@@ -296,11 +298,13 @@
   const busy = new Set();
   function applyDisabled() {
     const off = offline || starting;
-    for (const id of ['mon-off', 'mon-on', 'auto-off', 'logout', 'logout-all', 'countdown-cancel', 'after-movie-cancel',
+    for (const id of ['mon-off', 'mon-on', 'auto-off', 'logout', 'logout-all', 'countdown-cancel', 'after-movie-cancel', 'after-seed-cancel',
       'notify-test']) $(id).disabled = off || busy.has(id);
     for (const id of ['tile-shutdown', 'btn-shutdown', 'btn-restart']) $(id).disabled = off || !!pendingPower;
     $('sheet-confirm').disabled = off;
     $('sheet-after').disabled = off;
+    $('sheet-seed').disabled = off;
+    for (const b of $('sheet-seed-times').querySelectorAll('button')) b.disabled = off;
     // Conversion controls (Seriale, the sheets, the Acasă banner) carry data-net.
     for (const b of document.querySelectorAll('button[data-net]')) b.disabled = off || convertBusy || b.dataset.off === '1';
     // Translation controls (the season action, the sheets) carry data-subs.
@@ -680,6 +684,8 @@
     renderFooter(s);
     setPower(fromCache ? null : s.power);
     setAfterMovie(fromCache ? null : s.power && s.power.after_movie);
+    setAfterSeed(fromCache ? null : s.power && s.power.after_seed);
+    setAfterSeed(fromCache ? null : s.power && s.power.after_seed);
   }
 
   function renderEmpty() {
@@ -1840,6 +1846,7 @@
     try {
       const r = await api('/api/power/after-movie', {});
       setAfterMovie(r.power && r.power.after_movie);
+      setAfterSeed(r.power && r.power.after_seed); // arming one disarms the other
       if (afterMovie) $('after-movie-cancel').focus({ preventScroll: true });
       window.scrollTo({ top: 0, behavior: reducedMotion.matches ? 'auto' : 'smooth' });
       toast('PC-ul se oprește după film.');
@@ -1858,6 +1865,71 @@
       if (e.message !== 'auth') toast(e.message, true);
     } finally {
       busy.delete('after-movie-cancel');
+      applyDisabled();
+    }
+  });
+
+  // ---------- power: after seed (banner without a countdown) ----------
+  const SEED_TIMES = ['06:00', '08:00', '10:00'];
+  function setAfterSeed(a) {
+    afterSeed = a && a.armed ? a : null;
+    $('after-seed').hidden = !afterSeed;
+    if (!afterSeed) return;
+    const parts = ['Se oprește după seed', `cel târziu ${afterSeed.until}`];
+    const t = (afterSeed.torrents || [])[0];
+    if (t) {
+      const more = afterSeed.count > 1 ? ` și încă ${afterSeed.count - 1}` : '';
+      parts.push(`${t.title}: mai are ${n0.format(t.need_hours || 0)}${NBSP}h${more}`);
+    }
+    $('after-seed-text').textContent = parts.join(' · ');
+  }
+  // The hard stop chips in the sheet (radio group, arrow keys move the choice).
+  function renderSeedTimes() {
+    const box = $('sheet-seed-times');
+    fill(box, ...SEED_TIMES.map((t) => {
+      const on = t === seedUntil;
+      const c = h('button', 'choice', t);
+      c.type = 'button';
+      c.setAttribute('role', 'radio');
+      c.setAttribute('aria-checked', String(on));
+      c.tabIndex = on ? 0 : -1;
+      c.disabled = offline;
+      c.addEventListener('click', () => { seedUntil = t; renderSeedTimes(); box.querySelector('[aria-checked="true"]').focus(); });
+      return c;
+    }));
+  }
+  $('sheet-seed-times').addEventListener('keydown', (ev) => {
+    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+    ev.preventDefault();
+    const i = SEED_TIMES.indexOf(seedUntil);
+    seedUntil = SEED_TIMES[(i + (ev.key === 'ArrowRight' ? 1 : SEED_TIMES.length - 1)) % SEED_TIMES.length];
+    renderSeedTimes();
+    $('sheet-seed-times').querySelector('[aria-checked="true"]').focus();
+  });
+  async function armAfterSeed() {
+    closeSheet();
+    try {
+      const r = await api('/api/power/after-seed', { until: seedUntil });
+      setAfterMovie(r.power && r.power.after_movie);
+      setAfterSeed(r.power && r.power.after_seed);
+      if (afterSeed) $('after-seed-cancel').focus({ preventScroll: true });
+      window.scrollTo({ top: 0, behavior: reducedMotion.matches ? 'auto' : 'smooth' });
+      toast(`Monitoarele se sting. PC-ul se oprește după seed, cel târziu ${seedUntil}.`);
+    } catch (e) {
+      if (e.message !== 'auth') toast(e.message, true);
+    }
+  }
+  $('after-seed-cancel').addEventListener('click', async () => {
+    busy.add('after-seed-cancel');
+    applyDisabled();
+    try {
+      await api('/api/power/after-seed/cancel', {});
+      setAfterSeed(null);
+      toast('Oprirea după seed a fost anulată.');
+    } catch (e) {
+      if (e.message !== 'auth') toast(e.message, true);
+    } finally {
+      busy.delete('after-seed-cancel');
       applyDisabled();
     }
   });
@@ -1903,6 +1975,16 @@
       $('sheet-after-meta').textContent =
         `Când se termină ${movie.title}. Dacă îl oprești mai devreme, PC-ul rămâne pornit.`;
     }
+    // Third option while the H&R guard flags a torrent: stay on overnight only as long as needed.
+    const risk = last && last.hr_risk;
+    const worst = !restart && !afterSeed && risk && risk.count ? risk.worst : null;
+    $('sheet-seed-wrap').hidden = !worst;
+    if (worst) {
+      const who = risk.count > 1 ? `${worst.title} și încă ${risk.count - 1}` : worst.title;
+      $('sheet-seed-meta').textContent = `Sting monitoarele acum și țin PC-ul pornit doar cât îi trebuie lui ${who}`
+        + ` ca să prindă seed-ul la timp. Cel mult 12${NBSP}h; dacă pornești ceva pe TV, rămâne pornit.`;
+      renderSeedTimes();
+    }
     const warns = (last && last.hr_warnings) || [];
     $('sheet-warn').hidden = !warns.length;
     const lead = warns.length === 1 ? 'Un torrent n-a terminat seed-ul pe FileList.'
@@ -1937,6 +2019,7 @@
   $('scrim').addEventListener('click', () => closeSheet());
   $('sheet-confirm').addEventListener('click', () => power(sheetKind));
   $('sheet-after').addEventListener('click', () => armAfterMovie());
+  $('sheet-seed').addEventListener('click', () => armAfterSeed());
   document.addEventListener('keydown', (e) => {
     if (!openEl) return;
     if (e.key === 'Escape') { e.preventDefault(); closeSheet(); return; }

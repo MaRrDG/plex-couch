@@ -38,9 +38,32 @@ TV conversion) and **PC** (seeding, disk, services, notifications, shut down).
   notification says so; stop the movie earlier and the PC stays on (it stays armed for the next
   session, for up to 3 h with nothing playing). A banner on every tab cancels it. This is kept in
   memory only: restarting Plex Couch disarms it.
+- **Shut down after seed** ("Oprește după seed"): from the same sheet, only while the H&R
+  deadline guard ([jobs](jobs.md)) flags a torrent, with the latest stop time as chips "06:00"
+  (default), "08:00", "10:00". Arming turns the monitors off at once and keeps the PC on (it
+  resets Windows' idle sleep timer on every Plex poll) only until the first of:
+  - every torrent at risk at arm time is fine, counting only the scheduled windows still to
+    come (tonight's is over once the PC is off), or reached ratio 1 / 49 h, was deleted, or
+    missed its deadline;
+  - the chosen stop time;
+  - 12 h after arming (`jobs.hr_guard.cap_hours` can only lower it);
+  - no successful seed keeper tick for 30 min (qBittorrent down), or no tracked torrent gained
+    seeding time for 60 min (tracker or network down).
+
+  None of these grows with the number of torrents. Then the normal 60 s countdown and an ntfy
+  with the reason ("Seed-ul e la zi pentru Lupin S01, opresc PC-ul în 60 de secunde." / "Ora
+  06:00, opresc PC-ul în 60 de secunde (Lupin S01 mai are nevoie de 6 h)."). A banner on every
+  tab ("Se oprește după seed · cel târziu 06:00 · Lupin S01: mai are 6 h") has "Anulează" (no
+  notification); a Plex session that starts playing disarms it too. Memory only like "after the
+  movie", and arming one disarms the other. With `--dry-run` the countdown only logs "would
+  run shutdown". API: `POST /api/power/after-seed` `{"until": "06:00"}` (default
+  `jobs.hr_guard.stop`), `POST /api/power/after-seed/cancel`; `/api/status` `power.after_seed`
+  (`until`, `stop_at`, `since`, `count`, the 3 nearest `torrents`). In demo, arming only fakes
+  the state.
 - **Phone notifications** through [ntfy](https://ntfy.sh) (optional): "Film gata" when a new
   movie is downloaded (as soon as Bazarr has the Romanian subtitle, or after 20 minutes without
-  it), "Spațiu puțin" when the Radarr drive drops below 60 GB free, the after-movie shutdown,
+  it), "Spațiu puțin" when the Radarr drive drops below 60 GB free, the after-movie and after-seed shutdowns,
+  "Seed FileList" when a torrent may miss the H&R deadline (once a day),
   "Sezon nou" when the next season of a show starts downloading, and a "Watchlist" warning
   when the Sonarr cleanup stops itself because too many shows vanished at once (see [Background jobs](jobs.md)).
 - **Service status** for Plex, Radarr, Prowlarr, Bazarr and qBittorrent. Every service is

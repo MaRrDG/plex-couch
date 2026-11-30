@@ -257,6 +257,24 @@ pub async fn call_raw(base: &str, method: &str, path: &str, token: Option<&str>,
     (code, r.bytes().await.unwrap().to_vec())
 }
 
+/// A logged-in POST with a JSON body (and the CSRF header): `(status, JSON body)`.
+pub async fn call_json(base: &str, method: &str, path: &str, token: Option<&str>, body: &Value) -> (u16, Value) {
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut rb = c.request(method.parse().unwrap(), format!("{base}{path}"));
+    if let Some(t) = token {
+        rb = rb.header("Cookie", format!("pc_session={t}"));
+    }
+    let r = rb
+        .header("X-Requested-With", "plex-couch")
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    let code = r.status().as_u16();
+    (code, serde_json::from_slice(&r.bytes().await.unwrap()).unwrap_or(Value::Null))
+}
+
 /// Wait until `cond` holds (up to 5 s).
 pub async fn wait_for(cond: impl Fn() -> bool) {
     for _ in 0..500 {
