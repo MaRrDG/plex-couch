@@ -603,7 +603,8 @@ mod tests {
     #[test]
     fn hr_guard_fields_and_risk() {
         use crate::logic::hr_guard::tests::{at, EET};
-        let now = at(2026, 11, 30, 1, 30);
+        // Tuesday 01:30, Monday evening skipped: both fresh ones are short of 3 spare hours.
+        let now = at(2026, 12, 1, 1, 30);
         let added = at(2026, 11, 29, 22, 0);
         let raw = [
             json!({"hash": H1, "name": "Lupin.S01.2160p.NF.WEB-DL.DDP5.1.H.265-GRP", "category": "sonarr", "state": "uploading",
